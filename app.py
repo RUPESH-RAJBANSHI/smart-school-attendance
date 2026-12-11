@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 from datetime import datetime
 from modules.students import render_students_page
+from modules.camera import render_camera_page
 
 # Page configuration
 st.set_page_config(
@@ -71,7 +72,7 @@ if page == "Dashboard":
         "Time": ["09:05 AM", "09:08 AM", "-", "09:12 AM"]
     })
 
-    st.dataframe(data, use_container_width=True)
+    st.dataframe(data, width="stretch")
 
     st.caption(
         "Demonstration data only. These are fictional student records."
@@ -81,8 +82,7 @@ elif page == "Students":
     render_students_page()
 
 elif page == "Camera Monitoring":
-    st.title("Camera Monitoring")
-    st.info("Camera integration will be developed in a later phase.")
+    render_camera_page()
 
 elif page == "Attendance":
     st.title("Attendance Management")
