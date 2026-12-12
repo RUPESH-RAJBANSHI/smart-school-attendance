@@ -19,7 +19,7 @@ The system combines a user-friendly web interface, database management, and face
 - Delete student records
 - SQLite database integration
 - Uploaded or live Android video enrollment with face-presence checks
-- Video-based attendance with staff identity confirmation
+- Live Android-camera attendance with staff identity confirmation
 - Daily attendance records and history
 - Dashboard statistics from the attendance database
 
@@ -131,7 +131,7 @@ http://localhost:8501
 - [x] Android mobile camera integration
 - [x] OpenCV-based non-identifying face detection
 - [x] Uploaded and live Android video enrollment with non-identifying face detection
-- [x] Staff-confirmed attendance recording
+- [x] Staff-confirmed live-camera attendance recording
 - [x] Attendance history
 - [ ] Attendance reports
 - [x] Dashboard analytics

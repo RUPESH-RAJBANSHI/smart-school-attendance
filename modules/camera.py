@@ -1,8 +1,14 @@
 
+import ipaddress
+import re
+from urllib.parse import urlsplit
+
 import cv2
 import streamlit as st
 import threading
 import time
+
+from services.video_face_detection import detect_faces_in_live_stream
 
 
 class CameraStream:
@@ -25,7 +31,10 @@ class CameraStream:
         self.thread = None
 
         if not self.cap.isOpened():
-            self.error = "Unable to connect to Android camera."
+            self.error = (
+                "Unable to connect to the Android camera. Confirm the camera "
+                "server is running and the phone and computer are on the same Wi-Fi."
+            )
             self.cap.release()
             return
 
@@ -98,10 +107,70 @@ def resize_frame(frame, max_width=640, max_height=480):
     )
 
 
+def build_camera_stream_url(camera_url):
+    address = camera_url.strip()
+
+    try:
+        parsed_url = urlsplit(address)
+        port = parsed_url.port
+    except ValueError as error:
+        raise ValueError(
+            "Enter a valid camera address, such as http://192.168.1.3:8080."
+        ) from error
+
+    if port == 0:
+        raise ValueError("Use a camera port between 1 and 65535.")
+
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
+        raise ValueError(
+            "Include http:// or https:// in the camera address, "
+            "for example http://192.168.1.3:8080."
+        )
+
+    if parsed_url.username or parsed_url.password:
+        raise ValueError("Enter the camera address without a username or password.")
+
+    if parsed_url.path not in ("", "/") or parsed_url.query or parsed_url.fragment:
+        raise ValueError(
+            "Enter only the camera's base address; the app adds /video."
+        )
+
+    if re.fullmatch(r"[0-9.]+", parsed_url.hostname):
+        try:
+            ipaddress.ip_address(parsed_url.hostname)
+        except ValueError as error:
+            raise ValueError(
+                "The camera IP address looks malformed. Put a colon before the "
+                "port, for example http://192.168.1.3:8080."
+            ) from error
+
+    return address.rstrip("/") + "/video"
+
+
+def capture_live_camera_sample(camera_url, on_sample=None):
+    stream_url = build_camera_stream_url(camera_url)
+    camera = CameraStream(stream_url)
+
+    if camera.error:
+        raise ValueError(camera.error)
+
+    try:
+        return detect_faces_in_live_stream(
+            camera.read,
+            on_sample=on_sample,
+        )
+    finally:
+        camera.stop()
+
+
 def render_camera_page():
 
     st.title("Android Camera Monitoring")
     st.caption("Live Camera Feed and Non-Identifying Face Detection")
+    st.caption(
+        "Replace the example address with the IP and port shown by your Android "
+        "camera app. Keep the phone and computer on the same Wi-Fi."
+    )
 
     camera_url = st.text_input(
         "Android Camera Address",
@@ -145,10 +214,14 @@ def render_camera_page():
             st.error("Please enter your Android camera address.")
             return
 
+        try:
+            stream_url = build_camera_stream_url(camera_url)
+        except ValueError as error:
+            st.error(str(error))
+            return
+
         if st.session_state.camera_stream is not None:
             st.session_state.camera_stream.stop()
-
-        stream_url = camera_url.strip().rstrip("/") + "/video"
 
         camera = CameraStream(stream_url)
 
