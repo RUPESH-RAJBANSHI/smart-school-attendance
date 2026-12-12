@@ -6,5 +6,4 @@ pandas
 sqlalchemy
 plotly
 pillow
-qrcode[pil]
 python-dotenv

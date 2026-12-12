@@ -1,6 +1,6 @@
 # 🎓 Smart AI-Based School Attendance Management System
 
-A Python-based school attendance management system using Streamlit, SQLite, QR codes, and computer vision technologies.
+A Python-based school attendance management system using Streamlit, SQLite, and non-identifying computer vision.
 
 This project is being developed as a school exhibition prototype to demonstrate how technology can simplify student attendance management.
 
@@ -8,7 +8,7 @@ This project is being developed as a school exhibition prototype to demonstrate 
 
 The Smart AI-Based School Attendance Management System aims to provide a digital solution for managing student records and attendance.
 
-The system combines a user-friendly web interface, database management, QR code technology, and computer vision demonstrations.
+The system combines a user-friendly web interface, database management, and face-presence detection for staff-confirmed attendance.
 
 ## ✨ Current Features
 
@@ -18,9 +18,10 @@ The system combines a user-friendly web interface, database management, QR code 
 - Edit student information
 - Delete student records
 - SQLite database integration
-- Student QR code generation
-- QR code download
-- Dashboard with sample attendance statistics
+- Uploaded or live Android video enrollment with face-presence checks
+- Video-based attendance with staff identity confirmation
+- Daily attendance records and history
+- Dashboard statistics from the attendance database
 
 ## 🛠️ Technologies Used
 
@@ -34,7 +35,6 @@ The system combines a user-friendly web interface, database management, QR code 
 | NumPy | Image processing |
 | Pandas | Data management |
 | Plotly | Data visualization |
-| QRCode | QR code generation |
 | Pillow | Image processing |
 
 ## 📁 Project Structure
@@ -60,9 +60,12 @@ smart-school-attendance/
 │
 ├── modules/
 │   ├── __init__.py
+│   ├── attendance.py
+│   ├── camera.py
 │   └── students.py
 │
 ├── services/
+│   └── video_face_detection.py
 │
 └── venv/
 ```
@@ -125,14 +128,13 @@ http://localhost:8501
 - [x] Student database model
 - [x] Student registration
 - [x] Student management
-- [x] QR code generation
-- [ ] QR code scanning
-- [ ] Android mobile camera integration
-- [ ] OpenCV-based non-identifying face detection
-- [ ] Attendance recording
-- [ ] Attendance history
+- [x] Android mobile camera integration
+- [x] OpenCV-based non-identifying face detection
+- [x] Uploaded and live Android video enrollment with non-identifying face detection
+- [x] Staff-confirmed attendance recording
+- [x] Attendance history
 - [ ] Attendance reports
-- [ ] Dashboard analytics
+- [x] Dashboard analytics
 - [ ] Final testing and exhibition preparation
 
 ## 🔐 Privacy and Demonstration
@@ -140,13 +142,13 @@ http://localhost:8501
 This project is an educational prototype.
 
 - Use fictional student records for demonstrations.
-- QR codes are used for student attendance verification.
-- Computer vision demonstrations are designed without identifying students by their faces.
-- Avoid collecting or storing children's facial biometric information.
+- Short uploaded videos are checked only for visible face presence; they are not saved to the database.
+- Staff must confirm which student is in an attendance video; face detection does not identify students.
+- The app does not create or store facial templates or other facial biometric information.
 
 ## 🎯 Project Goal
 
-To demonstrate how Python, QR codes, databases, and computer vision can contribute to a modern and efficient school attendance management system.
+To demonstrate how Python, databases, and non-identifying computer vision can contribute to school attendance management.
 
 ## 👨‍💻 Developer
 

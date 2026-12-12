@@ -1,8 +1,14 @@
 import streamlit as st
 import pandas as pd
-from datetime import datetime
+from datetime import date
+from database.connection import SessionLocal
+from database.models import Attendance, Student
 from modules.students import render_students_page
 from modules.camera import render_camera_page
+from modules.attendance import (
+    render_attendance_history_page,
+    render_attendance_page,
+)
 
 # Page configuration
 st.set_page_config(
@@ -48,35 +54,57 @@ if page == "Dashboard":
 
     st.write("Welcome to the Smart School Attendance System.")
 
+    db = SessionLocal()
+    try:
+        total_students = db.query(Student).count()
+        present_today = db.query(Attendance).filter_by(
+            attendance_date=date.today(),
+            status="Present",
+        ).count()
+        today_records = (
+            db.query(Attendance, Student)
+            .join(Student, Attendance.student_id == Student.id)
+            .filter(Attendance.attendance_date == date.today())
+            .order_by(Attendance.attendance_time.desc())
+            .all()
+        )
+    finally:
+        db.close()
+
+    absent_today = max(total_students - present_today, 0)
+    attendance_rate = (
+        present_today / total_students * 100 if total_students else 0
+    )
+
     col1, col2, col3, col4 = st.columns(4)
 
-    col1.metric("Total Students", "250")
-    col2.metric("Present Today", "218")
-    col3.metric("Absent Today", "32")
-    col4.metric("Attendance Rate", "87.2%")
+    col1.metric("Total Students", total_students)
+    col2.metric("Present Today", present_today)
+    col3.metric("Not Marked Present", absent_today)
+    col4.metric("Attendance Rate", f"{attendance_rate:.1f}%")
 
     st.divider()
 
     st.subheader("Today's Attendance")
 
-    data = pd.DataFrame({
-        "Student ID": ["STU001", "STU002", "STU003", "STU004"],
-        "Student Name": [
-            "Aarav Sharma",
-            "Sita Rai",
-            "Rohan Thapa",
-            "Anisha Gurung"
-        ],
-        "Class": ["10", "9", "10", "8"],
-        "Status": ["Present", "Present", "Absent", "Present"],
-        "Time": ["09:05 AM", "09:08 AM", "-", "09:12 AM"]
-    })
-
-    st.dataframe(data, width="stretch")
-
-    st.caption(
-        "Demonstration data only. These are fictional student records."
-    )
+    if today_records:
+        data = pd.DataFrame([
+            {
+                "Student ID": student.student_code,
+                "Student Name": student.full_name,
+                "Class": student.class_name,
+                "Status": attendance.status,
+                "Time": attendance.attendance_time.strftime("%I:%M:%S %p"),
+            }
+            for attendance, student in today_records
+        ])
+        st.dataframe(
+            data,
+            hide_index=True,
+            alt="Today's recorded student attendance",
+        )
+    else:
+        st.info("No attendance has been recorded today.")
 
 elif page == "Students":
     render_students_page()
@@ -85,12 +113,10 @@ elif page == "Camera Monitoring":
     render_camera_page()
 
 elif page == "Attendance":
-    st.title("Attendance Management")
-    st.info("Attendance management module is coming soon.")
+    render_attendance_page()
 
 elif page == "Attendance History":
-    st.title("Attendance History")
-    st.info("Attendance history module is coming soon.")
+    render_attendance_history_page()
 
 elif page == "Reports":
     st.title("Attendance Reports")
