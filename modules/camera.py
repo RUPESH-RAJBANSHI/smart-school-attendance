@@ -1,32 +1,122 @@
 
 import cv2
 import streamlit as st
+import threading
 import time
+
+
+class CameraStream:
+
+    def __init__(self, stream_url):
+
+        self.cap = cv2.VideoCapture(
+            stream_url,
+            cv2.CAP_FFMPEG
+        )
+
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+        self.frame = None
+        self.frame_time = None
+        self.frame_count = 0
+        self.running = False
+        self.lock = threading.Lock()
+        self.error = None
+        self.thread = None
+
+        if not self.cap.isOpened():
+            self.error = "Unable to connect to Android camera."
+            self.cap.release()
+            return
+
+        self.running = True
+
+        self.thread = threading.Thread(
+            target=self.update,
+            daemon=True
+        )
+
+        self.thread.start()
+
+    def update(self):
+
+        while self.running:
+
+            success, frame = self.cap.read()
+
+            if success:
+
+                with self.lock:
+                    self.frame = frame
+                    self.frame_time = time.monotonic()
+                    self.frame_count += 1
+
+            else:
+                time.sleep(0.05)
+
+    def read(self):
+
+        with self.lock:
+
+            if self.frame is None:
+                return None, None
+
+            return self.frame.copy(), self.frame_time
+
+    def get_stats(self):
+
+        with self.lock:
+            return self.frame_count
+
+    def stop(self):
+
+        self.running = False
+
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=2)
+
+        self.cap.release()
+
+
+def resize_frame(frame, max_width=640, max_height=480):
+
+    height, width = frame.shape[:2]
+
+    scale = min(
+        max_width / width,
+        max_height / height,
+        1.0
+    )
+
+    new_width = int(width * scale)
+    new_height = int(height * scale)
+
+    return cv2.resize(
+        frame,
+        (new_width, new_height),
+        interpolation=cv2.INTER_AREA
+    )
 
 
 def render_camera_page():
 
     st.title("Android Camera Monitoring")
-    st.caption("Live Camera Feed and Face Detection")
+    st.caption("Live Camera Feed and Non-Identifying Face Detection")
 
-    # Camera address
     camera_url = st.text_input(
         "Android Camera Address",
         placeholder="http://192.168.1.3:8080",
         key="android_camera_url"
     )
 
-    # Camera settings
     enable_detection = st.checkbox(
         "Enable Face Detection",
         value=True
     )
 
-    # Initialize session state
-    if "camera_running" not in st.session_state:
-        st.session_state.camera_running = False
+    if "camera_stream" not in st.session_state:
+        st.session_state.camera_stream = None
 
-    # Camera controls
     col1, col2 = st.columns(2)
 
     with col1:
@@ -41,134 +131,153 @@ def render_camera_page():
             use_container_width=True
         )
 
-    # Start camera
+    if stop:
+
+        if st.session_state.camera_stream is not None:
+            st.session_state.camera_stream.stop()
+
+        st.session_state.camera_stream = None
+        st.rerun()
+
     if start:
+
         if not camera_url.strip():
             st.error("Please enter your Android camera address.")
             return
 
-        st.session_state.camera_running = True
+        if st.session_state.camera_stream is not None:
+            st.session_state.camera_stream.stop()
 
-    # Stop camera
-    if stop:
-        st.session_state.camera_running = False
-        st.rerun()
+        stream_url = camera_url.strip().rstrip("/") + "/video"
 
-    # Camera display
-    if st.session_state.camera_running:
+        camera = CameraStream(stream_url)
 
-        stream_url = camera_url.rstrip("/") + "/video"
-
-        st.info("Connecting to Android camera...")
-
-        cap = cv2.VideoCapture(
-            stream_url,
-            cv2.CAP_FFMPEG
-        )
-
-        # Request a small buffer where supported
-        cap = cv2.VideoCapture(stream_url, cv2.CAP_FFMPEG)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-
-        if not cap.isOpened():
-            st.error("Unable to connect to Android camera.")
-            st.session_state.camera_running = False
-            cap.release()
+        if camera.error:
+            st.error(camera.error)
             return
 
-        st.success("Android camera connected!")
+        st.session_state.camera_stream = camera
+        st.rerun()
 
-        frame_placeholder = st.empty()
-        status_placeholder = st.empty()
+    camera = st.session_state.camera_stream
 
-        # Load face detector
-        face_detector = cv2.CascadeClassifier(
-            cv2.data.haarcascades +
-            "haarcascade_frontalface_default.xml"
+    if camera is None:
+        st.info("Enter your Android camera address and click Start Live Camera.")
+        return
+
+    st.success("Android camera connected!")
+
+    frame_placeholder = st.empty()
+    status_placeholder = st.empty()
+    performance_placeholder = st.empty()
+
+    face_detector = cv2.CascadeClassifier(
+        cv2.data.haarcascades
+        + "haarcascade_frontalface_default.xml"
+    )
+
+    @st.fragment(run_every=0.10)
+    def display_camera():
+
+        frame, frame_time = camera.read()
+
+        if frame is None:
+            st.warning("Waiting for camera frames...")
+            return
+
+        original_height, original_width = frame.shape[:2]
+
+        # Preserve the original aspect ratio.
+        frame = resize_frame(
+            frame,
+            max_width=640,
+            max_height=640
         )
 
-        try:
-            while st.session_state.camera_running:
+        face_count = 0
+        detection_ms = 0
 
-                success, frame = cap.read()
+        if enable_detection:
 
-                if not success:
-                    status_placeholder.warning(
-                        "Unable to receive video from camera."
-                    )
-                    break
+            # Use a smaller grayscale image for faster detection.
+            detection_frame = cv2.resize(
+                frame,
+                (0, 0),
+                fx=0.5,
+                fy=0.5,
+                interpolation=cv2.INTER_AREA
+            )
 
-                # Resize video for faster display
-                frame = cv2.resize(
+            gray = cv2.cvtColor(
+                detection_frame,
+                cv2.COLOR_BGR2GRAY
+            )
+
+            detection_start = time.monotonic()
+
+            faces = face_detector.detectMultiScale(
+                gray,
+                scaleFactor=1.1,
+                minNeighbors=5,
+                minSize=(30, 30)
+            )
+
+            detection_ms = (
+                time.monotonic() - detection_start
+            ) * 1000
+
+            face_count = len(faces)
+
+            # Convert detection coordinates back to display size.
+            for (x, y, w, h) in faces:
+
+                x = int(x * 2)
+                y = int(y * 2)
+                w = int(w * 2)
+                h = int(h * 2)
+
+                cv2.rectangle(
                     frame,
-                    (640, 480)
+                    (x, y),
+                    (x + w, y + h),
+                    (0, 255, 0),
+                    2
                 )
 
-                face_count = 0
-
-                # Face detection only (not identity recognition)
-                if enable_detection:
-
-                    gray = cv2.cvtColor(
-                        frame,
-                        cv2.COLOR_BGR2GRAY
-                    )
-
-                    faces = face_detector.detectMultiScale(
-                        gray,
-                        scaleFactor=1.2,
-                        minNeighbors=5,
-                        minSize=(40, 40)
-                    )
-
-                    face_count = len(faces)
-
-                    for (x, y, w, h) in faces:
-
-                        cv2.rectangle(
-                            frame,
-                            (x, y),
-                            (x + w, y + h),
-                            (0, 255, 0),
-                            2
-                        )
-
-                        cv2.putText(
-                            frame,
-                            "Face Detected",
-                            (x, y - 10),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.6,
-                            (0, 255, 0),
-                            2
-                        )
-
-                # Convert BGR to RGB
-                frame = cv2.cvtColor(
+                cv2.putText(
                     frame,
-                    cv2.COLOR_BGR2RGB
+                    "Face Detected",
+                    (x, max(20, y - 10)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 255, 0),
+                    2
                 )
 
-                # Display live video
-                frame_placeholder.image(
-                    frame,
-                    channels="RGB",
-                    width="stretch"
-                )
+        rgb_frame = cv2.cvtColor(
+            frame,
+            cv2.COLOR_BGR2RGB
+        )
 
-                status_placeholder.metric(
-                    "Faces Detected",
-                    face_count
-                )
+        frame_placeholder.image(
+            rgb_frame,
+            channels="RGB",
+            width="stretch"
+        )
 
-                time.sleep(0.01)
+        status_placeholder.metric(
+            "Faces Detected",
+            face_count
+        )
 
-        except Exception as error:
-            st.error(f"Camera error: {error}")
+        frame_age_ms = (
+            time.monotonic() - frame_time
+        ) * 1000
 
-        finally:
-            cap.release()
-            st.session_state.camera_running = False
+        performance_placeholder.caption(
+            f"Original resolution: {original_width} × {original_height} | "
+            f"Frame age: {frame_age_ms:.0f} ms | "
+            f"Detection time: {detection_ms:.0f} ms"
+        )
 
-        st.info("Camera stopped.")
-
+    display_camera()
