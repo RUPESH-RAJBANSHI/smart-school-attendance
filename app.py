@@ -61,6 +61,13 @@ if page == "Dashboard":
             attendance_date=date.today(),
             status="Present",
         ).count()
+        absent_today = db.query(Attendance).filter_by(
+            attendance_date=date.today(),
+            status="Absent",
+        ).count()
+        unmarked_today = max(total_students - db.query(Attendance).filter(
+            Attendance.attendance_date == date.today()
+        ).count(), 0)
         today_records = (
             db.query(Attendance, Student)
             .join(Student, Attendance.student_id == Student.id)
@@ -71,7 +78,6 @@ if page == "Dashboard":
     finally:
         db.close()
 
-    absent_today = max(total_students - present_today, 0)
     attendance_rate = (
         present_today / total_students * 100 if total_students else 0
     )
@@ -80,8 +86,8 @@ if page == "Dashboard":
 
     col1.metric("Total Students", total_students)
     col2.metric("Present Today", present_today)
-    col3.metric("Not Marked Present", absent_today)
-    col4.metric("Attendance Rate", f"{attendance_rate:.1f}%")
+    col3.metric("Absent Today", absent_today)
+    col4.metric("Not Marked", unmarked_today)
 
     st.divider()
 

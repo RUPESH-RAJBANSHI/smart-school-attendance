@@ -15,7 +15,14 @@ def _clear_live_attendance_detection():
     st.session_state.live_attendance_detection = None
 
 
-def record_attendance(student_id: int) -> tuple[bool, str]:
+def record_attendance(
+    student_id: int,
+    status: str = "Present",
+) -> tuple[bool, str]:
+    allowed_statuses = {"Present", "Absent", "Late", "Leave", "Sick"}
+    if status not in allowed_statuses:
+        return False, "Invalid attendance status."
+
     db = SessionLocal()
     today = date.today()
 
@@ -29,18 +36,18 @@ def record_attendance(student_id: int) -> tuple[bool, str]:
             attendance_date=today,
         ).first()
         if existing:
-            return False, f"{student.full_name} is already marked present today."
+            return False, f"{student.full_name} already has attendance for today."
 
         db.add(
             Attendance(
                 student_id=student.id,
                 attendance_date=today,
                 attendance_time=datetime.now().time().replace(microsecond=0),
-                status="Present",
+                status=status,
             )
         )
         db.commit()
-        return True, f"{student.full_name} marked present."
+        return True, f"{student.full_name} marked {status.lower()}."
     except IntegrityError:
         db.rollback()
         return False, "Attendance has already been recorded today."
@@ -48,7 +55,14 @@ def record_attendance(student_id: int) -> tuple[bool, str]:
         db.close()
 
 
-def record_class_attendance(class_name: str) -> tuple[int, int, str]:
+def record_class_attendance(
+    class_name: str,
+    status: str = "Present",
+) -> tuple[int, int, str]:
+    allowed_statuses = {"Present", "Absent", "Late", "Leave", "Sick"}
+    if status not in allowed_statuses:
+        return 0, 0, "Invalid attendance status."
+
     db = SessionLocal()
     today = date.today()
 
@@ -74,7 +88,7 @@ def record_class_attendance(class_name: str) -> tuple[int, int, str]:
                         student_id=student.id,
                         attendance_date=today,
                         attendance_time=datetime.now().time().replace(microsecond=0),
-                        status="Present",
+                        status=status,
                     )
                 )
 
@@ -85,7 +99,7 @@ def record_class_attendance(class_name: str) -> tuple[int, int, str]:
         return (
             len(marked),
             already_recorded,
-            f"{len(marked)} student(s) marked present in class {class_name}.",
+            f"{len(marked)} student(s) marked {status.lower()} in class {class_name}.",
         )
     except IntegrityError:
         db.rollback()
@@ -288,6 +302,80 @@ def render_attendance_page():
                             )
                         else:
                             st.warning(message)
+
+    st.divider()
+    st.subheader("Manual status")
+    st.caption("Use manual status for Absent, Late, Leave, or Sick.")
+
+    with st.form("manual_attendance_status"):
+        selected_student_id = st.selectbox(
+            "Student",
+            options=student_ids,
+            format_func=lambda student_id: next(
+                f"{student.student_code} - {student.full_name}"
+                for student in students
+                if student.id == student_id
+            ),
+        )
+        selected_status = st.selectbox(
+            "Status",
+            options=["Present", "Absent", "Late", "Leave", "Sick"],
+        )
+        mark_status = st.form_submit_button(
+            f"Mark {selected_status}",
+            type="primary",
+            width="stretch",
+        )
+
+    if mark_status:
+        recorded, message = record_attendance(
+            selected_student_id,
+            selected_status,
+        )
+        if recorded:
+            st.success(message)
+        else:
+            st.warning(message)
+
+    st.divider()
+    st.subheader("Mark a whole class")
+
+    class_names = sorted(
+        {
+            student.class_name
+            for student in students
+            if student.class_name.strip()
+        }
+    )
+    if class_names:
+        selected_bulk_class = st.selectbox(
+            "Class",
+            options=class_names,
+            key="bulk_attendance_class",
+        )
+        selected_bulk_status = st.selectbox(
+            "Class status",
+            options=["Absent", "Late", "Leave", "Sick"],
+            key="bulk_attendance_status",
+        )
+
+        if st.button(
+            f"Mark unrecorded students in {selected_bulk_class} {selected_bulk_status}",
+            width="stretch",
+        ):
+            marked, already_recorded, message = record_class_attendance(
+                selected_bulk_class,
+                selected_bulk_status,
+            )
+            if marked:
+                st.success(message)
+            elif already_recorded:
+                st.info(
+                    f"All registered students in class {selected_bulk_class} "
+                    "already have attendance for today."
+                )
+            else:
+                st.warning(message)
 
     st.divider()
     st.subheader("Today's attendance")
