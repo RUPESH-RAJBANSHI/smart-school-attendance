@@ -33,6 +33,7 @@ h1 {
 st.sidebar.title("🎓 Smart Attendance")
 st.sidebar.caption("AI-Based School Management")
 
+
 page = st.sidebar.radio(
     "Navigation",
     [

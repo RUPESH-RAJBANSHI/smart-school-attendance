@@ -2,15 +2,29 @@
 import streamlit as st
 import pandas as pd
 import cv2
+import numpy as np
+import time
 from sqlalchemy.exc import IntegrityError
 
 from database.connection import SessionLocal
 from database.models import Student
-from modules.camera import capture_live_camera_sample
-from services.video_face_detection import detect_faces_in_video
+from modules.camera import CameraStream, build_camera_stream_url
+from services.video_face_detection import (
+    MIN_LIVE_FACE_FRAMES,
+    detect_faces_in_frame,
+    detect_faces_in_video,
+    VideoFaceDetection,
+)
 
 
 def _clear_live_enrollment_detection():
+    camera_stream = st.session_state.get("registration_camera_stream")
+    if camera_stream is not None:
+        camera_stream.stop()
+    st.session_state.registration_camera_stream = None
+    st.session_state.registration_frame_bytes = None
+    st.session_state.registration_face_streak = 0
+    st.session_state.registration_last_frame_number = 0
     st.session_state.live_enrollment_detection = None
 
 
@@ -23,6 +37,10 @@ def render_students_page():
     try:
         st.subheader("Register a student")
         st.session_state.setdefault("live_enrollment_detection", None)
+        st.session_state.setdefault("registration_camera_stream", None)
+        st.session_state.setdefault("registration_frame_bytes", None)
+        st.session_state.setdefault("registration_face_streak", 0)
+        st.session_state.setdefault("registration_last_frame_number", 0)
         video_source = st.segmented_control(
             "Enrollment video source",
             ["Upload a video", "Take live video"],
@@ -32,78 +50,172 @@ def render_students_page():
             required=True,
         )
 
-        st.info(
-            "Live registration uses the Android camera stream. Capture a short "
-            "sample, enter the student's details, then register. Face detection "
-            "does not identify anyone or save videos or facial data to the database."
-        )
-
         live_detection = st.session_state.live_enrollment_detection
         if video_source == "Take live video":
+            st.info(
+                "Live registration uses continuous face detection to capture "
+                "one registration frame. It does not identify anyone or save "
+                "videos or facial data."
+            )
             camera_url = st.text_input(
                 "Android camera address",
                 placeholder="http://192.168.1.3:8080",
                 key="registration_camera_url",
             )
-            st.caption(
-                "Step 1: enter the Android camera's base address (the app adds "
-                "/video). Step 2: take a five-second live sample. Then enter the "
-                "student details below."
-            )
 
-            if st.button(
-                "Take 5-second live video",
-                key="record_live_enrollment",
-                width="stretch",
-            ):
-                st.session_state.live_enrollment_detection = None
-                live_detection = None
+            camera_col, stop_col = st.columns(2)
+            with camera_col:
+                start_camera = st.button(
+                    "Start continuous live video",
+                    key="start_live_enrollment",
+                    width="stretch",
+                )
+            with stop_col:
+                stop_camera = st.button(
+                    "Stop live video",
+                    key="stop_live_enrollment",
+                    width="stretch",
+                )
 
+            if stop_camera:
+                _clear_live_enrollment_detection()
+                st.rerun()
+
+            if start_camera:
                 if not camera_url.strip():
                     st.error("Enter your Android camera address.")
                 else:
-                    preview_placeholder = st.empty()
-                    progress = st.progress(
-                        0,
-                        text="Connecting to the Android camera...",
-                    )
-
-                    def show_live_sample(frame, sampled, total):
-                        preview_placeholder.image(
-                            cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
-                            channels="RGB",
-                            alt="Live student enrollment camera preview",
-                            width="stretch",
-                        )
-                        progress.progress(
-                            sampled / total,
-                            text=f"Checking live video frame {sampled} of {total}",
-                        )
-
                     try:
-                        live_detection = capture_live_camera_sample(
-                            camera_url,
-                            on_sample=show_live_sample,
-                        )
-                        progress.progress(
-                            1.0,
-                            text="Live video check complete.",
-                        )
-                        st.session_state.live_enrollment_detection = (
-                            live_detection
-                        )
-                        if live_detection.frames_with_faces:
-                            st.success(
-                                "Live video captured; a face was detected in "
-                                f"{live_detection.frames_with_faces} of "
-                                f"{live_detection.frames_checked} frames."
-                            )
+                        stream_url = build_camera_stream_url(camera_url)
+                        existing_stream = st.session_state.registration_camera_stream
+                        if existing_stream is not None:
+                            existing_stream.stop()
+                        st.session_state.registration_camera_stream = None
+
+                        camera = CameraStream(stream_url)
+                        if camera.error:
+                            st.error(camera.error)
                         else:
-                            st.warning(
-                                "No face was detected. Record another live video."
-                            )
+                            st.session_state.registration_camera_stream = camera
+                            st.session_state.registration_frame_bytes = None
+                            st.session_state.registration_face_streak = 0
+                            st.session_state.registration_last_frame_number = 0
+                            st.session_state.live_enrollment_detection = None
+                            st.rerun()
                     except ValueError as error:
                         st.error(str(error))
+
+            camera = st.session_state.registration_camera_stream
+            if camera is not None:
+                preview_placeholder = st.empty()
+                status_placeholder = st.empty()
+
+                @st.fragment(run_every=0.15)
+                def show_registration_camera():
+                    frame, frame_time, frame_number = camera.read_latest()
+                    if camera.error:
+                        status_placeholder.error(camera.error)
+                        return
+
+                    if frame is None:
+                        status_placeholder.warning(
+                            "Waiting for live camera frames..."
+                        )
+                        return
+
+                    if (
+                        frame_time is not None
+                        and time.monotonic() - frame_time > 2
+                    ):
+                        status_placeholder.warning(
+                            "Waiting for fresh live camera frames..."
+                        )
+                        return
+
+                    last_processed_frame = st.session_state.get(
+                        "registration_last_frame_number",
+                        0,
+                    )
+                    if frame_number == last_processed_frame:
+                        status_placeholder.info(
+                            "Waiting for the next live camera frame..."
+                        )
+                        return
+                    st.session_state.registration_last_frame_number = frame_number
+
+                    face_count, preview_frame = detect_faces_in_frame(frame)
+
+                    if face_count == 1:
+                        st.session_state.registration_face_streak += 1
+                        status_placeholder.success(
+                            "Face detected. Capturing when position is stable..."
+                        )
+                    else:
+                        st.session_state.registration_face_streak = 0
+                        status_placeholder.info(
+                            "Waiting for exactly one clear face..."
+                        )
+
+                    success, preview = cv2.imencode(
+                        ".jpg",
+                        preview_frame,
+                        [cv2.IMWRITE_JPEG_QUALITY, 90],
+                    )
+                    if not success:
+                        status_placeholder.error(
+                            "Could not render the current camera frame."
+                        )
+                        return
+
+                    preview_placeholder.image(
+                        preview.tobytes(),
+                        alt="Live student registration preview",
+                        width="stretch",
+                    )
+
+                    if (
+                        st.session_state.registration_face_streak
+                        >= MIN_LIVE_FACE_FRAMES
+                        and st.session_state.registration_frame_bytes is None
+                    ):
+                        success, encoded = cv2.imencode(
+                            ".jpg",
+                            frame,
+                            [cv2.IMWRITE_JPEG_QUALITY, 95],
+                        )
+                        if success:
+                            st.session_state.registration_frame_bytes = (
+                                encoded.tobytes()
+                            )
+                            st.session_state.live_enrollment_detection = (
+                                VideoFaceDetection(
+                                    frames_checked=MIN_LIVE_FACE_FRAMES,
+                                    frames_with_faces=MIN_LIVE_FACE_FRAMES,
+                                    max_faces=1,
+                                )
+                            )
+                            camera.stop()
+                            st.session_state.registration_camera_stream = None
+                            status_placeholder.success(
+                                "Registration frame captured. Live video stopped."
+                            )
+                            st.rerun()
+                        else:
+                            status_placeholder.error(
+                                "Could not capture the registration frame. "
+                                "Keep the camera running and try again."
+                            )
+
+                show_registration_camera()
+
+            if st.session_state.registration_frame_bytes is not None:
+                st.image(
+                    st.session_state.registration_frame_bytes,
+                    caption="Captured registration frame",
+                    alt="Captured student face for registration",
+                    width="stretch",
+                )
+                st.success("Registration frame captured; ready to register.")
 
         st.subheader("Student details")
         with st.form("student_registration"):
@@ -133,7 +245,7 @@ def render_students_page():
                 )
             else:
                 st.caption(
-                    "The live sample above will be checked when you register."
+                    "Registration will use only the captured face frame."
                 )
 
             video_permission = st.checkbox(
@@ -150,6 +262,13 @@ def render_students_page():
                     else "Check video and register"
                 ),
                 width="stretch",
+                disabled=(
+                    video_source == "Take live video"
+                    and (
+                        st.session_state.registration_frame_bytes is None
+                        or live_detection is None
+                    )
+                ),
             )
 
             if submitted:
@@ -178,14 +297,39 @@ def render_students_page():
                         st.error("This Student ID already exists.")
                     else:
                         try:
-                            detection = (
-                                detect_faces_in_video(
+                            if video_source == "Upload a video":
+                                detection = detect_faces_in_video(
                                     enrollment_video.getvalue(),
                                     enrollment_video.name,
                                 )
-                                if video_source == "Upload a video"
-                                else live_detection
-                            )
+                            else:
+                                frame_bytes = (
+                                    st.session_state.registration_frame_bytes
+                                )
+                                if frame_bytes is None:
+                                    raise ValueError(
+                                        "No registration frame has been captured."
+                                    )
+                                captured_frame = cv2.imdecode(
+                                    np.frombuffer(frame_bytes, dtype=np.uint8),
+                                    cv2.IMREAD_COLOR,
+                                )
+                                if captured_frame is None:
+                                    raise ValueError(
+                                        "The captured registration frame could not be read."
+                                    )
+                                face_count, _ = detect_faces_in_frame(
+                                    captured_frame
+                                )
+                                if face_count != 1:
+                                    raise ValueError(
+                                        "Capture a new frame with exactly one clear face."
+                                    )
+                                detection = VideoFaceDetection(
+                                    frames_checked=1,
+                                    frames_with_faces=1,
+                                    max_faces=1,
+                                )
                         except ValueError as error:
                             st.error(str(error))
                         else:
@@ -193,10 +337,23 @@ def render_students_page():
                                 st.error(
                                     "The video check is missing. Upload or record a video."
                                 )
-                            elif detection.frames_with_faces == 0:
+                            elif (
+                                video_source == "Take live video"
+                                and (
+                                    detection.frames_with_faces == 0
+                                    or detection.max_faces != 1
+                                )
+                            ):
                                 st.error(
-                                    "No face was detected. Upload or record a clear "
-                                    "video and try again."
+                                    "The captured frame needs exactly one clear face."
+                                )
+                            elif (
+                                video_source == "Upload a video"
+                                and detection.frames_with_faces == 0
+                            ):
+                                st.error(
+                                    "No face was detected. Upload a clear video "
+                                    "and try again."
                                 )
                             else:
                                 new_student = Student(
@@ -213,12 +370,15 @@ def render_students_page():
                                     db.add(new_student)
                                     db.commit()
                                     st.session_state.live_enrollment_detection = None
+                                    st.session_state.registration_frame_bytes = None
+                                    st.session_state.registration_face_streak = 0
+                                    st.session_state.registration_last_frame_number = 0
                                     st.success(
                                         "Student registered after a face-presence check."
                                     )
                                     st.caption(
-                                        f"Checked {detection.frames_checked} video frames. "
-                                        "The video was not added to the student record, "
+                                        "A registration frame was captured and checked. "
+                                        "The frame was not added to the student record, "
                                         "and no facial data was retained."
                                     )
                                 except IntegrityError:

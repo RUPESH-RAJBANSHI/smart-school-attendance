@@ -7,6 +7,7 @@ from typing import Callable
 
 import cv2
 import numpy as np
+from functools import lru_cache
 
 
 MAX_VIDEO_SIZE_BYTES = 25 * 1024 * 1024
@@ -14,6 +15,7 @@ MAX_VIDEO_DURATION_SECONDS = 20
 MAX_SAMPLED_FRAMES = 30
 LIVE_CAPTURE_SECONDS = 5
 LIVE_CAPTURE_SAMPLES = 10
+MIN_LIVE_FACE_FRAMES = 3
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
 
 
@@ -24,6 +26,7 @@ class VideoFaceDetection:
     max_faces: int
 
 
+@lru_cache(maxsize=1)
 def _create_face_detector():
     detector = cv2.CascadeClassifier(
         cv2.data.haarcascades
@@ -51,12 +54,34 @@ def _inspect_frame(frame, detector):
         minNeighbors=5,
         minSize=(30, 30),
     )
+    for (x, y, w, h) in faces:
+        cv2.rectangle(
+            frame,
+            (x, y),
+            (x + w, y + h),
+            (0, 255, 0),
+            2,
+        )
+        cv2.putText(
+            frame,
+            "Face Detected",
+            (x, max(20, y - 10)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 255, 0),
+            2,
+        )
     return len(faces), frame
+
+
+def detect_faces_in_frame(frame: np.ndarray) -> tuple[int, np.ndarray]:
+    detector = _create_face_detector()
+    return _inspect_frame(frame, detector)
 
 
 def detect_faces_in_live_stream(
     read_frame: Callable[[], tuple[np.ndarray | None, float | None]],
-    on_sample: Callable[[np.ndarray, int, int], None] | None = None,
+    on_sample: Callable[[np.ndarray, int, int, int], None] | None = None,
 ) -> VideoFaceDetection:
     detector = _create_face_detector()
     started_at = time.monotonic()
@@ -101,7 +126,12 @@ def detect_faces_in_live_stream(
                 max_faces = max(max_faces, face_count)
 
             if on_sample is not None:
-                on_sample(preview_frame, frames_checked, LIVE_CAPTURE_SAMPLES)
+                on_sample(
+                    preview_frame,
+                    frames_checked,
+                    LIVE_CAPTURE_SAMPLES,
+                    face_count,
+                )
 
             next_sample_at = max(next_sample_at, time.monotonic()) + (
                 LIVE_CAPTURE_SECONDS / LIVE_CAPTURE_SAMPLES

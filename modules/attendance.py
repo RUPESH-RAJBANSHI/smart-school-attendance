@@ -1,4 +1,5 @@
 from datetime import date, datetime
+import time
 
 import cv2
 import pandas as pd
@@ -11,10 +12,21 @@ from modules.camera import (
     CameraStream,
     build_camera_stream_url,
 )
-from services.video_face_detection import detect_faces_in_video
+from services.video_face_detection import (
+    detect_faces_in_frame,
+    detect_faces_in_video,
+)
 
 
 def _clear_live_attendance_detection():
+    stream = st.session_state.get("continuous_attendance_stream")
+    if stream is not None:
+        stream.stop()
+    st.session_state.continuous_attendance_stream = None
+    st.session_state.continuous_attendance_marked = False
+    st.session_state.continuous_attendance_confirmations = 0
+    st.session_state.continuous_attendance_message = ""
+    st.session_state.continuous_attendance_last_frame_number = 0
     st.session_state.live_attendance_detection = None
 
 
@@ -217,6 +229,7 @@ def render_attendance_page():
         st.session_state.setdefault("continuous_attendance_marked", False)
         st.session_state.setdefault("continuous_attendance_confirmations", 0)
         st.session_state.setdefault("continuous_attendance_message", "")
+        st.session_state.setdefault("continuous_attendance_last_frame_number", 0)
 
         start_col, stop_col = st.columns(2)
         with start_col:
@@ -240,6 +253,7 @@ def render_attendance_page():
             st.session_state.continuous_attendance_marked = False
             st.session_state.continuous_attendance_confirmations = 0
             st.session_state.continuous_attendance_message = ""
+            st.session_state.continuous_attendance_last_frame_number = 0
             st.rerun()
 
         if start_continuous:
@@ -254,6 +268,7 @@ def render_attendance_page():
                     old_stream = st.session_state.continuous_attendance_stream
                     if old_stream is not None:
                         old_stream.stop()
+                    st.session_state.continuous_attendance_stream = None
 
                     stream = CameraStream(stream_url)
                     if stream.error:
@@ -263,6 +278,7 @@ def render_attendance_page():
                         st.session_state.continuous_attendance_marked = False
                         st.session_state.continuous_attendance_confirmations = 0
                         st.session_state.continuous_attendance_message = ""
+                        st.session_state.continuous_attendance_last_frame_number = 0
                         st.rerun()
 
         stream = st.session_state.continuous_attendance_stream
@@ -270,52 +286,55 @@ def render_attendance_page():
             st.success("Continuous attendance monitoring is running.")
             preview_placeholder = st.empty()
             status_placeholder = st.empty()
-            face_detector = cv2.CascadeClassifier(
-                cv2.data.haarcascades
-                + "haarcascade_frontalface_default.xml"
-            )
 
-            @st.fragment(run_every=0.50)
+            @st.fragment(run_every=0.15)
             def monitor_continuous_attendance():
-                frame, _ = stream.read()
+                frame, frame_time, frame_number = stream.read_latest()
+                if stream.error:
+                    status_placeholder.error(stream.error)
+                    return
+
                 if frame is None:
                     status_placeholder.warning("Waiting for camera frames...")
                     return
 
-                height, width = frame.shape[:2]
-                scale = min(640 / width, 480 / height, 1.0)
-                if scale < 1:
-                    frame = cv2.resize(
-                        frame,
-                        (int(width * scale), int(height * scale)),
-                        interpolation=cv2.INTER_AREA,
+                if frame_time is not None and time.monotonic() - frame_time > 2:
+                    status_placeholder.warning(
+                        "Waiting for fresh live camera frames..."
                     )
+                    return
 
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                faces = face_detector.detectMultiScale(
-                    gray,
-                    scaleFactor=1.1,
-                    minNeighbors=5,
-                    minSize=(30, 30),
+                if (
+                    frame_number
+                    == st.session_state.continuous_attendance_last_frame_number
+                ):
+                    status_placeholder.info(
+                        "Waiting for the next live camera frame..."
+                    )
+                    return
+                st.session_state.continuous_attendance_last_frame_number = (
+                    frame_number
                 )
 
-                for (x, y, w, h) in faces:
-                    cv2.rectangle(
-                        frame,
-                        (x, y),
-                        (x + w, y + h),
-                        (0, 255, 0),
-                        2,
+                face_count, preview_frame = detect_faces_in_frame(frame)
+                success, encoded = cv2.imencode(
+                    ".jpg",
+                    preview_frame,
+                    [cv2.IMWRITE_JPEG_QUALITY, 90],
+                )
+                if not success:
+                    status_placeholder.error(
+                        "Could not render the current camera frame."
                     )
+                    return
 
                 preview_placeholder.image(
-                    cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
-                    channels="RGB",
+                    encoded.tobytes(),
+                    alt="Continuous live attendance camera preview",
                     width="stretch",
-                    alt="Continuous live attendance camera",
                 )
 
-                if len(faces) > 0:
+                if face_count > 0:
                     confirmations = (
                         st.session_state.continuous_attendance_confirmations + 1
                     )
@@ -344,7 +363,7 @@ def render_attendance_page():
                 message = st.session_state.continuous_attendance_message
                 if message:
                     status_placeholder.success(message)
-                elif len(faces) > 0:
+                elif face_count > 0:
                     status_placeholder.info(
                         "Face detected. Confirming continuously..."
                     )

@@ -1,27 +1,22 @@
 
 import ipaddress
 import re
+import threading
+import time
 from urllib.parse import urlsplit
 
 import cv2
 import streamlit as st
-import threading
-import time
 
-from services.video_face_detection import detect_faces_in_live_stream
+from services.video_face_detection import (
+    detect_faces_in_frame,
+    detect_faces_in_live_stream,
+)
 
 
 class CameraStream:
 
     def __init__(self, stream_url):
-
-        self.cap = cv2.VideoCapture(
-            stream_url,
-            cv2.CAP_FFMPEG
-        )
-
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-
         self.frame = None
         self.frame_time = None
         self.frame_count = 0
@@ -29,6 +24,25 @@ class CameraStream:
         self.lock = threading.Lock()
         self.error = None
         self.thread = None
+        self.consecutive_read_failures = 0
+
+        try:
+            self.cap = cv2.VideoCapture(
+                stream_url,
+                cv2.CAP_FFMPEG,
+                [
+                    cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+                    5000,
+                    cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+                    1500,
+                ],
+            )
+        except cv2.error:
+            self.error = (
+                "Could not open the camera stream with a supported video "
+                "backend. Check the camera address and OpenCV installation."
+            )
+            return
 
         if not self.cap.isOpened():
             self.error = (
@@ -50,18 +64,41 @@ class CameraStream:
     def update(self):
 
         while self.running:
-
-            success, frame = self.cap.read()
+            try:
+                success, frame = self.cap.read()
+            except cv2.error:
+                self.error = "The camera stream stopped while reading frames."
+                self.running = False
+                break
 
             if success:
-
+                self.consecutive_read_failures = 0
+                frame_height, frame_width = frame.shape[:2]
+                if frame_width > 640:
+                    scale = 640 / frame_width
+                    frame = cv2.resize(
+                        frame,
+                        (
+                            640,
+                            max(1, int(frame_height * scale)),
+                        ),
+                        interpolation=cv2.INTER_AREA,
+                    )
                 with self.lock:
                     self.frame = frame
                     self.frame_time = time.monotonic()
                     self.frame_count += 1
 
             else:
-                time.sleep(0.05)
+                self.consecutive_read_failures += 1
+                if self.consecutive_read_failures >= 2:
+                    self.error = (
+                        "The camera stopped sending frames. Check the Android "
+                        "camera stream and restart live video."
+                    )
+                    self.running = False
+                    break
+                time.sleep(0.1)
 
     def read(self):
 
@@ -71,6 +108,12 @@ class CameraStream:
                 return None, None
 
             return self.frame.copy(), self.frame_time
+
+    def read_latest(self):
+        with self.lock:
+            if self.frame is None:
+                return None, None, self.frame_count
+            return self.frame.copy(), self.frame_time, self.frame_count
 
     def get_stats(self):
 
@@ -85,26 +128,6 @@ class CameraStream:
             self.thread.join(timeout=2)
 
         self.cap.release()
-
-
-def resize_frame(frame, max_width=640, max_height=480):
-
-    height, width = frame.shape[:2]
-
-    scale = min(
-        max_width / width,
-        max_height / height,
-        1.0
-    )
-
-    new_width = int(width * scale)
-    new_height = int(height * scale)
-
-    return cv2.resize(
-        frame,
-        (new_width, new_height),
-        interpolation=cv2.INTER_AREA
-    )
 
 
 def build_camera_stream_url(camera_url):
@@ -185,19 +208,20 @@ def render_camera_page():
 
     if "camera_stream" not in st.session_state:
         st.session_state.camera_stream = None
+    st.session_state.setdefault("camera_last_frame_number", 0)
 
     col1, col2 = st.columns(2)
 
     with col1:
         start = st.button(
             "Start Live Camera",
-            use_container_width=True
+            width="stretch"
         )
 
     with col2:
         stop = st.button(
             "Stop Camera",
-            use_container_width=True
+            width="stretch"
         )
 
     if stop:
@@ -206,6 +230,7 @@ def render_camera_page():
             st.session_state.camera_stream.stop()
 
         st.session_state.camera_stream = None
+        st.session_state.camera_last_frame_number = 0
         st.rerun()
 
     if start:
@@ -222,6 +247,7 @@ def render_camera_page():
 
         if st.session_state.camera_stream is not None:
             st.session_state.camera_stream.stop()
+        st.session_state.camera_stream = None
 
         camera = CameraStream(stream_url)
 
@@ -230,6 +256,7 @@ def render_camera_page():
             return
 
         st.session_state.camera_stream = camera
+        st.session_state.camera_last_frame_number = 0
         st.rerun()
 
     camera = st.session_state.camera_stream
@@ -244,98 +271,51 @@ def render_camera_page():
     status_placeholder = st.empty()
     performance_placeholder = st.empty()
 
-    face_detector = cv2.CascadeClassifier(
-        cv2.data.haarcascades
-        + "haarcascade_frontalface_default.xml"
-    )
-
-    @st.fragment(run_every=0.10)
+    @st.fragment(run_every=0.15)
     def display_camera():
-
-        frame, frame_time = camera.read()
-
-        if frame is None:
-            st.warning("Waiting for camera frames...")
+        frame, frame_time, frame_number = camera.read_latest()
+        if camera.error:
+            status_placeholder.error(camera.error)
             return
 
-        original_height, original_width = frame.shape[:2]
+        if frame is None:
+            status_placeholder.warning("Waiting for camera frames...")
+            return
 
-        # Preserve the original aspect ratio.
-        frame = resize_frame(
-            frame,
-            max_width=640,
-            max_height=640
-        )
+        if frame_time is not None and time.monotonic() - frame_time > 2:
+            status_placeholder.warning("Waiting for fresh live camera frames...")
+            return
+
+        if frame_number == st.session_state.camera_last_frame_number:
+            status_placeholder.info("Waiting for the next live camera frame...")
+            return
+        st.session_state.camera_last_frame_number = frame_number
+
+        original_height, original_width = frame.shape[:2]
 
         face_count = 0
         detection_ms = 0
 
         if enable_detection:
-
-            # Use a smaller grayscale image for faster detection.
-            detection_frame = cv2.resize(
-                frame,
-                (0, 0),
-                fx=0.5,
-                fy=0.5,
-                interpolation=cv2.INTER_AREA
-            )
-
-            gray = cv2.cvtColor(
-                detection_frame,
-                cv2.COLOR_BGR2GRAY
-            )
-
             detection_start = time.monotonic()
+            face_count, display_frame = detect_faces_in_frame(frame)
+            detection_ms = (time.monotonic() - detection_start) * 1000
+        else:
+            display_frame = frame
 
-            faces = face_detector.detectMultiScale(
-                gray,
-                scaleFactor=1.1,
-                minNeighbors=5,
-                minSize=(30, 30)
-            )
-
-            detection_ms = (
-                time.monotonic() - detection_start
-            ) * 1000
-
-            face_count = len(faces)
-
-            # Convert detection coordinates back to display size.
-            for (x, y, w, h) in faces:
-
-                x = int(x * 2)
-                y = int(y * 2)
-                w = int(w * 2)
-                h = int(h * 2)
-
-                cv2.rectangle(
-                    frame,
-                    (x, y),
-                    (x + w, y + h),
-                    (0, 255, 0),
-                    2
-                )
-
-                cv2.putText(
-                    frame,
-                    "Face Detected",
-                    (x, max(20, y - 10)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6,
-                    (0, 255, 0),
-                    2
-                )
-
-        rgb_frame = cv2.cvtColor(
-            frame,
-            cv2.COLOR_BGR2RGB
+        success, encoded = cv2.imencode(
+            ".jpg",
+            display_frame,
+            [cv2.IMWRITE_JPEG_QUALITY, 90],
         )
+        if not success:
+            status_placeholder.error("Could not render the current camera frame.")
+            return
 
         frame_placeholder.image(
-            rgb_frame,
-            channels="RGB",
-            width="stretch"
+            encoded.tobytes(),
+            alt="Live camera preview with face detection status",
+            width="stretch",
         )
 
         status_placeholder.metric(
@@ -348,7 +328,7 @@ def render_camera_page():
         ) * 1000
 
         performance_placeholder.caption(
-            f"Original resolution: {original_width} × {original_height} | "
+            f"Camera frame: {original_width} × {original_height} | "
             f"Frame age: {frame_age_ms:.0f} ms | "
             f"Detection time: {detection_ms:.0f} ms"
         )
