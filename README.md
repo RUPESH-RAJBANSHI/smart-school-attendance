@@ -40,6 +40,7 @@ The system combines traditional attendance management with computer vision-based
 
 ### 3. Attendance Management
 - Automatic live-camera bulk attendance demonstration
+- Continuous live-camera attendance monitoring
 - Select a class and mark the whole class Present
 - Non-identifying face-presence detection
 - Prevent duplicate daily attendance records

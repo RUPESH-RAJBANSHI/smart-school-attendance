@@ -7,7 +7,10 @@ from sqlalchemy.exc import IntegrityError
 
 from database.connection import SessionLocal
 from database.models import Attendance, Student
-from modules.camera import capture_live_camera_sample
+from modules.camera import (
+    CameraStream,
+    build_camera_stream_url,
+)
 from services.video_face_detection import detect_faces_in_video
 
 
@@ -108,6 +111,44 @@ def record_class_attendance(
         db.close()
 
 
+def update_attendance_status(
+    attendance_id: int,
+    status: str,
+) -> tuple[bool, str]:
+    allowed_statuses = {"Present", "Absent", "Late", "Leave", "Sick"}
+    if status not in allowed_statuses:
+        return False, "Invalid attendance status."
+
+    db = SessionLocal()
+    try:
+        attendance = db.query(Attendance).filter_by(id=attendance_id).first()
+        if attendance is None:
+            return False, "This attendance record no longer exists."
+
+        attendance.status = status
+        db.commit()
+        return True, f"Attendance status changed to {status}."
+    except IntegrityError:
+        db.rollback()
+        return False, "Attendance status could not be updated."
+    finally:
+        db.close()
+
+
+def delete_attendance(attendance_id: int) -> tuple[bool, str]:
+    db = SessionLocal()
+    try:
+        attendance = db.query(Attendance).filter_by(id=attendance_id).first()
+        if attendance is None:
+            return False, "This attendance record no longer exists."
+
+        db.delete(attendance)
+        db.commit()
+        return True, "Attendance record deleted."
+    finally:
+        db.close()
+
+
 def render_attendance_page():
     st.title("Attendance management")
     st.caption("Use the live camera feed to check face presence for attendance.")
@@ -169,72 +210,150 @@ def render_attendance_page():
         )
         st.caption(
             "Enter the camera's base address; the app adds /video. "
-            "Capture a five-second live sample before marking attendance."
+            "Start continuous monitoring to mark attendance automatically."
         )
 
-        if st.button(
-            "Take 5-second live attendance video",
-            key="record_live_attendance",
-            width="stretch",
-        ):
-            st.session_state.live_attendance_detection = None
-            live_detection = None
+        st.session_state.setdefault("continuous_attendance_stream", None)
+        st.session_state.setdefault("continuous_attendance_marked", False)
+        st.session_state.setdefault("continuous_attendance_confirmations", 0)
+        st.session_state.setdefault("continuous_attendance_message", "")
 
+        start_col, stop_col = st.columns(2)
+        with start_col:
+            start_continuous = st.button(
+                "Start Continuous Attendance",
+                width="stretch",
+                key="start_continuous_attendance",
+            )
+        with stop_col:
+            stop_continuous = st.button(
+                "Stop Continuous Attendance",
+                width="stretch",
+                key="stop_continuous_attendance",
+            )
+
+        if stop_continuous:
+            stream = st.session_state.continuous_attendance_stream
+            if stream is not None:
+                stream.stop()
+            st.session_state.continuous_attendance_stream = None
+            st.session_state.continuous_attendance_marked = False
+            st.session_state.continuous_attendance_confirmations = 0
+            st.session_state.continuous_attendance_message = ""
+            st.rerun()
+
+        if start_continuous:
             if not camera_url.strip():
                 st.error("Enter your Android camera address.")
             else:
-                preview_placeholder = st.empty()
-                progress = st.progress(
-                    0,
-                    text="Connecting to the Android camera...",
+                try:
+                    stream_url = build_camera_stream_url(camera_url)
+                except ValueError as error:
+                    st.error(str(error))
+                else:
+                    old_stream = st.session_state.continuous_attendance_stream
+                    if old_stream is not None:
+                        old_stream.stop()
+
+                    stream = CameraStream(stream_url)
+                    if stream.error:
+                        st.error(stream.error)
+                    else:
+                        st.session_state.continuous_attendance_stream = stream
+                        st.session_state.continuous_attendance_marked = False
+                        st.session_state.continuous_attendance_confirmations = 0
+                        st.session_state.continuous_attendance_message = ""
+                        st.rerun()
+
+        stream = st.session_state.continuous_attendance_stream
+        if stream is not None:
+            st.success("Continuous attendance monitoring is running.")
+            preview_placeholder = st.empty()
+            status_placeholder = st.empty()
+            face_detector = cv2.CascadeClassifier(
+                cv2.data.haarcascades
+                + "haarcascade_frontalface_default.xml"
+            )
+
+            @st.fragment(run_every=0.50)
+            def monitor_continuous_attendance():
+                frame, _ = stream.read()
+                if frame is None:
+                    status_placeholder.warning("Waiting for camera frames...")
+                    return
+
+                height, width = frame.shape[:2]
+                scale = min(640 / width, 480 / height, 1.0)
+                if scale < 1:
+                    frame = cv2.resize(
+                        frame,
+                        (int(width * scale), int(height * scale)),
+                        interpolation=cv2.INTER_AREA,
+                    )
+
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                faces = face_detector.detectMultiScale(
+                    gray,
+                    scaleFactor=1.1,
+                    minNeighbors=5,
+                    minSize=(30, 30),
                 )
 
-                def show_live_sample(frame, sampled, total):
-                    preview_placeholder.image(
-                        cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
-                        channels="RGB",
-                        alt="Live attendance camera preview",
-                        width="stretch",
-                    )
-                    progress.progress(
-                        sampled / total,
-                        text=f"Checking live video frame {sampled} of {total}",
+                for (x, y, w, h) in faces:
+                    cv2.rectangle(
+                        frame,
+                        (x, y),
+                        (x + w, y + h),
+                        (0, 255, 0),
+                        2,
                     )
 
-                try:
-                    live_detection = capture_live_camera_sample(
-                        camera_url,
-                        on_sample=show_live_sample,
+                preview_placeholder.image(
+                    cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
+                    channels="RGB",
+                    width="stretch",
+                    alt="Continuous live attendance camera",
+                )
+
+                if len(faces) > 0:
+                    confirmations = (
+                        st.session_state.continuous_attendance_confirmations + 1
                     )
-                    progress.progress(
-                        1.0,
-                        text="Live video check complete.",
-                    )
-                    st.session_state.live_attendance_detection = live_detection
-                    if live_detection.frames_with_faces:
-                        st.success(
-                            "Live video captured; a face was detected in "
-                            f"{live_detection.frames_with_faces} of "
-                            f"{live_detection.frames_checked} frames."
-                        )
+                    st.session_state.continuous_attendance_confirmations = confirmations
+
+                    if (
+                        confirmations >= 3
+                        and not st.session_state.continuous_attendance_marked
+                    ):
                         marked, already_recorded, message = record_class_attendance(
                             selected_class
                         )
+                        st.session_state.continuous_attendance_marked = True
                         if marked:
-                            st.success(message)
+                            st.session_state.continuous_attendance_message = message
                         elif already_recorded:
-                            st.info(
-                                f"All registered students in class {selected_class} "
-                                "are already marked present today."
+                            st.session_state.continuous_attendance_message = (
+                                f"Class {selected_class} already has today's "
+                                "attendance records."
                             )
                         else:
-                            st.warning(message)
-                    else:
-                        st.warning(
-                            "No face was detected. Record another live video."
-                        )
-                except ValueError as error:
-                    st.error(str(error))
+                            st.session_state.continuous_attendance_message = message
+                else:
+                    st.session_state.continuous_attendance_confirmations = 0
+
+                message = st.session_state.continuous_attendance_message
+                if message:
+                    status_placeholder.success(message)
+                elif len(faces) > 0:
+                    status_placeholder.info(
+                        "Face detected. Confirming continuously..."
+                    )
+                else:
+                    status_placeholder.warning(
+                        "Monitoring continuously; no face detected."
+                    )
+
+            monitor_continuous_attendance()
 
     if video_source == "Upload a video":
         with st.form("video_attendance"):
@@ -405,18 +524,86 @@ def _render_attendance_records(selected_date):
         st.info("No attendance has been recorded for this date.")
         return
 
-    table = [
-        {
+    table = []
+    record_options = []
+
+    for attendance, student in records:
+        table.append({
             "Student ID": student.student_code,
             "Name": student.full_name,
             "Class": student.class_name,
             "Status": attendance.status,
             "Time": attendance.attendance_time.strftime("%I:%M:%S %p"),
-        }
-        for attendance, student in records
-    ]
+        })
+        record_options.append(
+            (
+                attendance.id,
+                f"{student.student_code} - {student.full_name}",
+                attendance.status,
+            )
+        )
+
     st.dataframe(
         pd.DataFrame(table),
         hide_index=True,
         alt=f"Attendance records for {selected_date.isoformat()}",
     )
+
+    st.divider()
+    st.subheader("Edit or delete attendance")
+
+    selected_record = st.selectbox(
+        "Attendance record",
+        options=record_options,
+        format_func=lambda record: (
+            f"{record[1]} - {record[2]} "
+            f"(record {record[0]})"
+        ),
+        key=f"attendance_record_{selected_date.isoformat()}",
+    )
+    attendance_id = selected_record[0]
+
+    col1, col2 = st.columns(2)
+    with col1:
+        new_status = st.selectbox(
+            "New status",
+            options=["Present", "Absent", "Late", "Leave", "Sick"],
+            index=["Present", "Absent", "Late", "Leave", "Sick"].index(
+                selected_record[2]
+            ),
+            key=f"new_status_{selected_date.isoformat()}_{attendance_id}",
+        )
+        if st.button(
+            "Update status",
+            width="stretch",
+            key=f"update_status_{selected_date.isoformat()}_{attendance_id}",
+        ):
+            updated, message = update_attendance_status(
+                attendance_id,
+                new_status,
+            )
+            if updated:
+                st.success(message)
+                st.rerun()
+            else:
+                st.warning(message)
+
+    with col2:
+        st.write("Delete this record")
+        confirm_delete = st.checkbox(
+            "Confirm deletion",
+            key=f"confirm_delete_{selected_date.isoformat()}_{attendance_id}",
+        )
+        if st.button(
+            "Delete attendance",
+            type="secondary",
+            width="stretch",
+            disabled=not confirm_delete,
+            key=f"delete_status_{selected_date.isoformat()}_{attendance_id}",
+        ):
+            deleted, message = delete_attendance(attendance_id)
+            if deleted:
+                st.success(message)
+                st.rerun()
+            else:
+                st.warning(message)
