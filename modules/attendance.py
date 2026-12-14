@@ -9,13 +9,21 @@ from sqlalchemy.exc import IntegrityError
 from database.connection import SessionLocal
 from database.models import Attendance, Student
 from modules.camera import (
+    CAMERA_PREVIEW_INTERVAL_SECONDS,
+    CAMERA_PREVIEW_JPEG_QUALITY,
     CameraStream,
     build_camera_stream_url,
 )
+from services.face_recognition import (
+    detect_and_embed_faces,
+    match_face_template,
+)
+from services.live_face_tracking import LiveFaceTracker
 from services.video_face_detection import (
-    detect_faces_in_frame,
     detect_faces_in_video,
 )
+
+LIVE_ATTENDANCE_FACE_DURATION_SECONDS = 5
 
 
 def _clear_live_attendance_detection():
@@ -23,11 +31,9 @@ def _clear_live_attendance_detection():
     if stream is not None:
         stream.stop()
     st.session_state.continuous_attendance_stream = None
-    st.session_state.continuous_attendance_marked = False
-    st.session_state.continuous_attendance_confirmations = 0
-    st.session_state.continuous_attendance_message = ""
     st.session_state.continuous_attendance_last_frame_number = 0
-    st.session_state.live_attendance_detection = None
+    st.session_state.live_face_tracker = None
+    st.session_state.live_attendance_results = {}
 
 
 def record_attendance(
@@ -40,6 +46,7 @@ def record_attendance(
 
     db = SessionLocal()
     today = date.today()
+    attendance_time = datetime.now().time().replace(microsecond=0)
 
     try:
         student = db.query(Student).filter_by(id=student_id).first()
@@ -51,13 +58,24 @@ def record_attendance(
             attendance_date=today,
         ).first()
         if existing:
-            return False, f"{student.full_name} already has attendance for today."
+            if status == "Present" and existing.status == "Absent":
+                existing.status = status
+                existing.attendance_time = attendance_time
+                db.commit()
+                return True, f"{student.full_name} marked present."
+            if status == "Present" and existing.status == "Present":
+                return True, f"{student.full_name} is already marked present today."
+            return (
+                False,
+                f"{student.full_name} already has {existing.status.lower()} "
+                "attendance for today.",
+            )
 
         db.add(
             Attendance(
                 student_id=student.id,
                 attendance_date=today,
-                attendance_time=datetime.now().time().replace(microsecond=0),
+                attendance_time=attendance_time,
                 status=status,
             )
         )
@@ -163,11 +181,14 @@ def delete_attendance(attendance_id: int) -> tuple[bool, str]:
 
 def render_attendance_page():
     st.title("Attendance management")
-    st.caption("Use the live camera feed to check face presence for attendance.")
+    st.caption(
+        "Live camera mode matches a registered face and marks the student "
+        "Present after each confident match stays visible for five seconds."
+    )
     st.warning(
-        "Face detection does not identify individual students. Live mode may "
-        "mark a whole selected class present; uploaded-video mode uses staff "
-        "confirmation. Video and face data are not saved to the database."
+        "Face templates are session-only and are lost when this browser session "
+        "ends. Unknown faces are not stored; verify consent and "
+        "the match in your local testing before using attendance records."
     )
 
     db = SessionLocal()
@@ -176,12 +197,14 @@ def render_attendance_page():
     finally:
         db.close()
 
-    if not students:
-        st.info("Register a student before recording attendance.")
-        return
-
+    st.session_state.setdefault("student_face_templates", {})
     student_ids = [student.id for student in students]
-    st.session_state.setdefault("live_attendance_detection", None)
+    students_by_id = {student.id: student for student in students}
+    face_templates = {
+        student_id: template
+        for student_id, template in st.session_state.student_face_templates.items()
+        if student_id in students_by_id
+    }
     video_source = st.segmented_control(
         "Attendance video source",
         ["Live camera", "Upload a video"],
@@ -191,30 +214,18 @@ def render_attendance_page():
         required=True,
     )
 
-    live_detection = st.session_state.live_attendance_detection
     attendance_video = None
 
     if video_source == "Live camera":
-        class_names = sorted(
-            {
-                student.class_name
-                for student in students
-                if student.class_name.strip()
-            }
+        st.caption(
+            f"Face profiles enrolled in this session: {len(face_templates)}."
         )
-        if not class_names:
-            st.error("No student classes are registered.")
-            return
+        if not face_templates:
+            st.info(
+                "Enroll students' face templates in Student Management in this "
+                "same browser session before starting identity matching."
+            )
 
-        selected_class = st.selectbox(
-            "Class to mark present",
-            options=class_names,
-            key="attendance_live_class",
-        )
-        st.warning(
-            "Automatic live mode marks every registered student in the selected "
-            "class when any face is detected. It does not identify individual students."
-        )
         camera_url = st.text_input(
             "Android camera address",
             placeholder="http://192.168.1.3:8080",
@@ -222,27 +233,30 @@ def render_attendance_page():
         )
         st.caption(
             "Enter the camera's base address; the app adds /video. "
-            "Start continuous monitoring to mark attendance automatically."
+            "Keep one enrolled student in view for five seconds. A frame is "
+            "captured when a face first appears."
         )
 
         st.session_state.setdefault("continuous_attendance_stream", None)
-        st.session_state.setdefault("continuous_attendance_marked", False)
-        st.session_state.setdefault("continuous_attendance_confirmations", 0)
-        st.session_state.setdefault("continuous_attendance_message", "")
         st.session_state.setdefault("continuous_attendance_last_frame_number", 0)
+        if st.session_state.get("live_face_tracker") is None:
+            st.session_state.live_face_tracker = LiveFaceTracker(
+                LIVE_ATTENDANCE_FACE_DURATION_SECONDS
+            )
+        st.session_state.setdefault("live_attendance_results", {})
 
         start_col, stop_col = st.columns(2)
         with start_col:
             start_continuous = st.button(
-                "Start Continuous Attendance",
+                "Start Face Detection",
                 width="stretch",
-                key="start_continuous_attendance",
+                key="start_live_face_capture",
             )
         with stop_col:
             stop_continuous = st.button(
-                "Stop Continuous Attendance",
+                "Stop Face Detection",
                 width="stretch",
-                key="stop_continuous_attendance",
+                key="stop_live_face_capture",
             )
 
         if stop_continuous:
@@ -250,10 +264,9 @@ def render_attendance_page():
             if stream is not None:
                 stream.stop()
             st.session_state.continuous_attendance_stream = None
-            st.session_state.continuous_attendance_marked = False
-            st.session_state.continuous_attendance_confirmations = 0
-            st.session_state.continuous_attendance_message = ""
             st.session_state.continuous_attendance_last_frame_number = 0
+            st.session_state.live_face_tracker.reset()
+            st.session_state.live_attendance_results = {}
             st.rerun()
 
         if start_continuous:
@@ -275,30 +288,32 @@ def render_attendance_page():
                         st.error(stream.error)
                     else:
                         st.session_state.continuous_attendance_stream = stream
-                        st.session_state.continuous_attendance_marked = False
-                        st.session_state.continuous_attendance_confirmations = 0
-                        st.session_state.continuous_attendance_message = ""
                         st.session_state.continuous_attendance_last_frame_number = 0
+                        st.session_state.live_face_tracker.reset()
+                        st.session_state.live_attendance_results = {}
                         st.rerun()
 
         stream = st.session_state.continuous_attendance_stream
         if stream is not None:
-            st.success("Continuous attendance monitoring is running.")
+            st.success("Live face detection is running.")
             preview_placeholder = st.empty()
             status_placeholder = st.empty()
 
-            @st.fragment(run_every=0.15)
+            @st.fragment(run_every=CAMERA_PREVIEW_INTERVAL_SECONDS)
             def monitor_continuous_attendance():
                 frame, frame_time, frame_number = stream.read_latest()
                 if stream.error:
+                    st.session_state.live_face_tracker.reset()
                     status_placeholder.error(stream.error)
                     return
 
                 if frame is None:
+                    st.session_state.live_face_tracker.reset()
                     status_placeholder.warning("Waiting for camera frames...")
                     return
 
                 if frame_time is not None and time.monotonic() - frame_time > 2:
+                    st.session_state.live_face_tracker.reset()
                     status_placeholder.warning(
                         "Waiting for fresh live camera frames..."
                     )
@@ -316,11 +331,62 @@ def render_attendance_page():
                     frame_number
                 )
 
-                face_count, preview_frame = detect_faces_in_frame(frame)
+                try:
+                    detected_faces, preview_frame = detect_and_embed_faces(frame)
+                    face_count = len(detected_faces)
+                    current_matches = {}
+                    face_results = []
+                    for detected_face in detected_faces:
+                        matched_student_id, match_score = (None, 0.0)
+                        if face_templates:
+                            matched_student_id, match_score = match_face_template(
+                                detected_face.embedding,
+                                face_templates,
+                            )
+                        student = students_by_id.get(matched_student_id)
+                        if student is None:
+                            matched_student_id = None
+                            label = "UNKNOWN PERSON"
+                            color = (0, 0, 255)
+                        else:
+                            current_matches[matched_student_id] = max(
+                                match_score,
+                                current_matches.get(matched_student_id, 0.0),
+                            )
+                            label = (
+                                f"{student.full_name} ({student.student_code})"
+                            )
+                            color = (0, 255, 0)
+
+                        x, y, box_width, box_height = detected_face.box
+                        cv2.rectangle(
+                            preview_frame,
+                            (x, y),
+                            (x + box_width, y + box_height),
+                            color,
+                            2,
+                        )
+                        cv2.putText(
+                            preview_frame,
+                            label,
+                            (x, max(20, y - 10)),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.55,
+                            color,
+                            2,
+                        )
+                        face_results.append(
+                            (matched_student_id, label, match_score)
+                        )
+                except (RuntimeError, ValueError) as error:
+                    st.session_state.live_face_tracker.reset()
+                    status_placeholder.error(str(error))
+                    return
+
                 success, encoded = cv2.imencode(
                     ".jpg",
                     preview_frame,
-                    [cv2.IMWRITE_JPEG_QUALITY, 90],
+                    [cv2.IMWRITE_JPEG_QUALITY, CAMERA_PREVIEW_JPEG_QUALITY],
                 )
                 if not success:
                     status_placeholder.error(
@@ -330,51 +396,66 @@ def render_attendance_page():
 
                 preview_placeholder.image(
                     encoded.tobytes(),
-                    alt="Continuous live attendance camera preview",
+                    alt="Live face detection camera preview",
                     width="stretch",
                 )
 
-                if face_count > 0:
-                    confirmations = (
-                        st.session_state.continuous_attendance_confirmations + 1
+                durations, ready_student_ids = st.session_state.live_face_tracker.update(
+                    set(current_matches),
+                    time.monotonic(),
+                )
+                attendance_changed = False
+                for student_id in ready_student_ids:
+                    recorded, message = record_attendance(student_id)
+                    st.session_state.live_attendance_results[student_id] = (
+                        recorded,
+                        message,
                     )
-                    st.session_state.continuous_attendance_confirmations = confirmations
+                    st.session_state.live_face_tracker.mark_completed(student_id)
+                    attendance_changed = attendance_changed or recorded
 
-                    if (
-                        confirmations >= 3
-                        and not st.session_state.continuous_attendance_marked
-                    ):
-                        marked, already_recorded, message = record_class_attendance(
-                            selected_class
+                if attendance_changed:
+                    st.rerun()
+
+                if face_count == 0:
+                    status_placeholder.warning("No face detected.")
+                else:
+                    status_messages = []
+                    for student_id, label, score in face_results:
+                        if student_id is None:
+                            status_messages.append(label)
+                            continue
+                        result = st.session_state.live_attendance_results.get(
+                            student_id
                         )
-                        st.session_state.continuous_attendance_marked = True
-                        if marked:
-                            st.session_state.continuous_attendance_message = message
-                        elif already_recorded:
-                            st.session_state.continuous_attendance_message = (
-                                f"Class {selected_class} already has today's "
-                                "attendance records."
-                            )
+                        if result is not None:
+                            status_messages.append(result[1])
                         else:
-                            st.session_state.continuous_attendance_message = message
-                else:
-                    st.session_state.continuous_attendance_confirmations = 0
-
-                message = st.session_state.continuous_attendance_message
-                if message:
-                    status_placeholder.success(message)
-                elif face_count > 0:
-                    status_placeholder.info(
-                        "Face detected. Confirming continuously..."
-                    )
-                else:
-                    status_placeholder.warning(
-                        "Monitoring continuously; no face detected."
-                    )
+                            seconds = min(
+                                durations.get(student_id, 0.0),
+                                LIVE_ATTENDANCE_FACE_DURATION_SECONDS,
+                            )
+                            status_messages.append(
+                                f"{label} matched ({score:.3f}); "
+                                f"{seconds:.1f}/"
+                                f"{LIVE_ATTENDANCE_FACE_DURATION_SECONDS} seconds"
+                            )
+                    if not face_templates:
+                        status_placeholder.info(
+                            "No face templates are enrolled in this browser session."
+                        )
+                    else:
+                        status_placeholder.markdown(
+                            "\n\n".join(status_messages)
+                        )
 
             monitor_continuous_attendance()
 
     if video_source == "Upload a video":
+        if not students:
+            st.info("Register a student before recording attendance.")
+            return
+
         with st.form("video_attendance"):
             selected_student_id = st.selectbox(
                 "Student confirmed by staff",
@@ -442,6 +523,10 @@ def render_attendance_page():
                             st.warning(message)
 
     st.divider()
+    if not students:
+        st.info("Register a student before recording attendance.")
+        return
+
     st.subheader("Manual status")
     st.caption("Use manual status for Absent, Late, Leave, or Sick.")
 
@@ -567,6 +652,9 @@ def _render_attendance_records(selected_date):
         hide_index=True,
         alt=f"Attendance records for {selected_date.isoformat()}",
     )
+
+    if st.session_state.get("current_user_role") != "admin":
+        return
 
     st.divider()
     st.subheader("Edit or delete attendance")

@@ -13,6 +13,10 @@ from services.video_face_detection import (
     detect_faces_in_live_stream,
 )
 
+CAMERA_PREVIEW_INTERVAL_SECONDS = 0.15
+CAMERA_PREVIEW_JPEG_QUALITY = 65
+CAMERA_MAX_FRAME_WIDTH = 480
+
 
 class CameraStream:
 
@@ -52,6 +56,7 @@ class CameraStream:
             self.cap.release()
             return
 
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self.running = True
 
         self.thread = threading.Thread(
@@ -74,12 +79,12 @@ class CameraStream:
             if success:
                 self.consecutive_read_failures = 0
                 frame_height, frame_width = frame.shape[:2]
-                if frame_width > 640:
-                    scale = 640 / frame_width
+                if frame_width > CAMERA_MAX_FRAME_WIDTH:
+                    scale = CAMERA_MAX_FRAME_WIDTH / frame_width
                     frame = cv2.resize(
                         frame,
                         (
-                            640,
+                            CAMERA_MAX_FRAME_WIDTH,
                             max(1, int(frame_height * scale)),
                         ),
                         interpolation=cv2.INTER_AREA,
@@ -271,7 +276,7 @@ def render_camera_page():
     status_placeholder = st.empty()
     performance_placeholder = st.empty()
 
-    @st.fragment(run_every=0.15)
+    @st.fragment(run_every=CAMERA_PREVIEW_INTERVAL_SECONDS)
     def display_camera():
         frame, frame_time, frame_number = camera.read_latest()
         if camera.error:
@@ -306,7 +311,7 @@ def render_camera_page():
         success, encoded = cv2.imencode(
             ".jpg",
             display_frame,
-            [cv2.IMWRITE_JPEG_QUALITY, 90],
+            [cv2.IMWRITE_JPEG_QUALITY, CAMERA_PREVIEW_JPEG_QUALITY],
         )
         if not success:
             status_placeholder.error("Could not render the current camera frame.")

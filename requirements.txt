@@ -1,8 +1,11 @@
 
 streamlit
-opencv-python<5
+opencv-python>=4.10,<5
+cryptography>=44,<47
 numpy
 pandas
+openpyxl>=3.1,<4
+reportlab>=4.2,<5
 sqlalchemy
 plotly
 pillow

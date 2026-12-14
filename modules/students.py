@@ -15,6 +15,23 @@ from services.video_face_detection import (
     detect_faces_in_video,
     VideoFaceDetection,
 )
+from services.face_recognition import (
+    extract_face_template,
+    extract_face_template_from_video,
+)
+from services.face_enrollment_storage import (
+    PERSISTENT_STORAGE_MODE,
+    create_enrollment,
+    get_face_storage_mode,
+)
+
+
+def _cache_face_template(student_id, face_template):
+    templates = st.session_state.student_face_templates
+    current_templates = templates.get(student_id, [])
+    if current_templates and isinstance(current_templates[0], (int, float)):
+        current_templates = [current_templates]
+    templates[student_id] = current_templates + [face_template.tolist()]
 
 
 def _clear_live_enrollment_detection():
@@ -30,11 +47,22 @@ def _clear_live_enrollment_detection():
 
 def render_students_page():
     st.title("Student Management")
-    st.caption("Register students using a short video, then manage their records.")
+    storage_mode = get_face_storage_mode()
+    if storage_mode == PERSISTENT_STORAGE_MODE:
+        st.caption(
+            "Register students and store authorized face templates encrypted "
+            "in the local database."
+        )
+    else:
+        st.caption(
+            "Register students and enroll face templates for matching during "
+            "this browser session."
+        )
 
     db = SessionLocal()
 
     try:
+        st.session_state.setdefault("student_face_templates", {})
         st.subheader("Register a student")
         st.session_state.setdefault("live_enrollment_detection", None)
         st.session_state.setdefault("registration_camera_stream", None)
@@ -52,11 +80,16 @@ def render_students_page():
 
         live_detection = st.session_state.live_enrollment_detection
         if video_source == "Take live video":
-            st.info(
-                "Live registration uses continuous face detection to capture "
-                "one registration frame. It does not identify anyone or save "
-                "videos or facial data."
-            )
+            if storage_mode == PERSISTENT_STORAGE_MODE:
+                st.info(
+                    "Live registration creates an encrypted persistent face "
+                    "template. Raw camera frames are not saved to the database."
+                )
+            else:
+                st.info(
+                    "Live registration creates a face template for matching. "
+                    "Templates are kept only in this browser session."
+                )
             camera_url = st.text_input(
                 "Android camera address",
                 placeholder="http://192.168.1.3:8080",
@@ -249,7 +282,8 @@ def render_students_page():
                 )
 
             video_permission = st.checkbox(
-                "I have permission to process this student's video.",
+                "I have school authorization and parent/guardian consent to use "
+                "this student's face template.",
             )
             student_confirmed = st.checkbox(
                 "I confirmed the video shows the student named above.",
@@ -302,6 +336,15 @@ def render_students_page():
                                     enrollment_video.getvalue(),
                                     enrollment_video.name,
                                 )
+                                if detection.frames_with_faces == 0:
+                                    raise ValueError(
+                                        "No face was detected. Upload a clear video "
+                                        "and try again."
+                                    )
+                                face_template = extract_face_template_from_video(
+                                    enrollment_video.getvalue(),
+                                    enrollment_video.name,
+                                )
                             else:
                                 frame_bytes = (
                                     st.session_state.registration_frame_bytes
@@ -318,72 +361,67 @@ def render_students_page():
                                     raise ValueError(
                                         "The captured registration frame could not be read."
                                     )
-                                face_count, _ = detect_faces_in_frame(
+                                face_template = extract_face_template(
                                     captured_frame
                                 )
-                                if face_count != 1:
-                                    raise ValueError(
-                                        "Capture a new frame with exactly one clear face."
-                                    )
-                                detection = VideoFaceDetection(
-                                    frames_checked=1,
-                                    frames_with_faces=1,
-                                    max_faces=1,
-                                )
-                        except ValueError as error:
+                        except (RuntimeError, ValueError) as error:
                             st.error(str(error))
                         else:
-                            if detection is None:
-                                st.error(
-                                    "The video check is missing. Upload or record a video."
-                                )
-                            elif (
-                                video_source == "Take live video"
-                                and (
-                                    detection.frames_with_faces == 0
-                                    or detection.max_faces != 1
-                                )
-                            ):
-                                st.error(
-                                    "The captured frame needs exactly one clear face."
-                                )
-                            elif (
-                                video_source == "Upload a video"
-                                and detection.frames_with_faces == 0
-                            ):
-                                st.error(
-                                    "No face was detected. Upload a clear video "
-                                    "and try again."
-                                )
-                            else:
-                                new_student = Student(
-                                    student_code=student_code.strip(),
-                                    full_name=full_name.strip(),
-                                    class_name=class_name.strip(),
-                                    section=section.strip() or None,
-                                    roll_number=roll_number.strip() or None,
-                                    guardian_name=guardian_name.strip() or None,
-                                    guardian_phone=guardian_phone.strip() or None,
-                                )
+                            new_student = Student(
+                                student_code=student_code.strip(),
+                                full_name=full_name.strip(),
+                                class_name=class_name.strip(),
+                                section=section.strip() or None,
+                                roll_number=roll_number.strip() or None,
+                                guardian_name=guardian_name.strip() or None,
+                                guardian_phone=guardian_phone.strip() or None,
+                            )
 
-                                try:
-                                    db.add(new_student)
-                                    db.commit()
-                                    st.session_state.live_enrollment_detection = None
-                                    st.session_state.registration_frame_bytes = None
-                                    st.session_state.registration_face_streak = 0
-                                    st.session_state.registration_last_frame_number = 0
-                                    st.success(
-                                        "Student registered after a face-presence check."
+                            try:
+                                db.add(new_student)
+                                db.flush()
+                                if (
+                                    get_face_storage_mode()
+                                    == PERSISTENT_STORAGE_MODE
+                                ):
+                                    create_enrollment(
+                                        db,
+                                        student_id=new_student.id,
+                                        template=face_template,
+                                        user_id=st.session_state["current_user_id"],
                                     )
+                                db.commit()
+                                _cache_face_template(
+                                    new_student.id,
+                                    face_template,
+                                )
+                                st.session_state.live_enrollment_detection = None
+                                st.session_state.registration_frame_bytes = None
+                                st.session_state.registration_face_streak = 0
+                                st.session_state.registration_last_frame_number = 0
+                                st.success(
+                                    "Student registered and face template enrolled."
+                                )
+                                if (
+                                    get_face_storage_mode()
+                                    == PERSISTENT_STORAGE_MODE
+                                ):
                                     st.caption(
-                                        "A registration frame was captured and checked. "
-                                        "The frame was not added to the student record, "
-                                        "and no facial data was retained."
+                                        "The encrypted face template is stored in "
+                                        "the local database. No face image was saved."
                                     )
-                                except IntegrityError:
-                                    db.rollback()
-                                    st.error("This Student ID already exists.")
+                                else:
+                                    st.caption(
+                                        "The template is available only in this "
+                                        "browser session. No face image or template "
+                                        "was saved to the database."
+                                    )
+                            except IntegrityError:
+                                db.rollback()
+                                st.error("This Student ID already exists.")
+                            except RuntimeError as error:
+                                db.rollback()
+                                st.error(str(error))
 
         st.divider()
 
@@ -423,6 +461,90 @@ def render_students_page():
             )
         else:
             st.info("No students found.")
+
+        st.divider()
+
+        if students:
+            st.subheader("Enroll or refresh an existing student's face template")
+            st.caption(
+                "Enroll an additional template for this student. Upload a short "
+                "video showing only the selected student."
+            )
+            with st.form("existing_face_enrollment"):
+                face_student_id = st.selectbox(
+                    "Student",
+                    options=[student.id for student in students],
+                    format_func=lambda student_id: next(
+                        f"{student.student_code} - {student.full_name}"
+                        for student in students
+                        if student.id == student_id
+                    ),
+                )
+                face_video = st.file_uploader(
+                    "Face enrollment video",
+                    type=["mp4", "mov", "avi", "mkv", "webm"],
+                    max_upload_size=25,
+                )
+                face_permission = st.checkbox(
+                    "I have school authorization and parent/guardian consent to "
+                    "process and match this student's face."
+                )
+                face_identity_confirmed = st.checkbox(
+                    "I verified that the selected student is the person in the video."
+                )
+                enroll_face = st.form_submit_button(
+                    "Enroll face template",
+                    type="primary",
+                )
+
+            if enroll_face:
+                if face_video is None:
+                    st.error("Upload a short face enrollment video.")
+                elif not face_permission or not face_identity_confirmed:
+                    st.error(
+                        "Confirm permission and the student's identity before enrollment."
+                    )
+                else:
+                    try:
+                        face_template = extract_face_template_from_video(
+                            face_video.getvalue(),
+                            face_video.name,
+                        )
+                    except (RuntimeError, ValueError) as error:
+                        st.error(str(error))
+                    else:
+                        if (
+                            get_face_storage_mode()
+                            == PERSISTENT_STORAGE_MODE
+                        ):
+                            try:
+                                create_enrollment(
+                                    db,
+                                    student_id=face_student_id,
+                                    template=face_template,
+                                    user_id=st.session_state["current_user_id"],
+                                )
+                                db.commit()
+                            except RuntimeError as error:
+                                db.rollback()
+                                st.error(str(error))
+                            else:
+                                _cache_face_template(
+                                    face_student_id,
+                                    face_template,
+                                )
+                                st.success(
+                                    "Encrypted face enrollment stored. No face "
+                                    "image was saved."
+                                )
+                        else:
+                            _cache_face_template(
+                                face_student_id,
+                                face_template,
+                            )
+                            st.success(
+                                "Face template enrolled for this browser session only."
+                            )
 
         st.divider()
 
@@ -493,6 +615,10 @@ def render_students_page():
                 if st.button("Delete Selected Student", type="secondary"):
                     db.delete(selected_student)
                     db.commit()
+                    st.session_state.student_face_templates.pop(
+                        selected_student.id,
+                        None,
+                    )
                     st.success("Student deleted successfully!")
                  
 
