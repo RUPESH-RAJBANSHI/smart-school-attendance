@@ -214,6 +214,8 @@ def render_camera_page():
     if "camera_stream" not in st.session_state:
         st.session_state.camera_stream = None
     st.session_state.setdefault("camera_last_frame_number", 0)
+    st.session_state.setdefault("camera_last_face_count", None)
+    st.session_state.setdefault("camera_last_performance_update", 0.0)
 
     col1, col2 = st.columns(2)
 
@@ -236,6 +238,8 @@ def render_camera_page():
 
         st.session_state.camera_stream = None
         st.session_state.camera_last_frame_number = 0
+        st.session_state.camera_last_face_count = None
+        st.session_state.camera_last_performance_update = 0.0
         st.rerun()
 
     if start:
@@ -262,6 +266,8 @@ def render_camera_page():
 
         st.session_state.camera_stream = camera
         st.session_state.camera_last_frame_number = 0
+        st.session_state.camera_last_face_count = None
+        st.session_state.camera_last_performance_update = 0.0
         st.rerun()
 
     camera = st.session_state.camera_stream
@@ -292,7 +298,6 @@ def render_camera_page():
             return
 
         if frame_number == st.session_state.camera_last_frame_number:
-            status_placeholder.info("Waiting for the next live camera frame...")
             return
         st.session_state.camera_last_frame_number = frame_number
 
@@ -323,19 +328,27 @@ def render_camera_page():
             width="stretch",
         )
 
-        status_placeholder.metric(
-            "Faces Detected",
-            face_count
-        )
+        if st.session_state.camera_last_face_count != face_count:
+            st.session_state.camera_last_face_count = face_count
+            status_placeholder.metric(
+                "Faces Detected",
+                face_count
+            )
 
         frame_age_ms = (
             time.monotonic() - frame_time
         ) * 1000
 
-        performance_placeholder.caption(
-            f"Camera frame: {original_width} × {original_height} | "
-            f"Frame age: {frame_age_ms:.0f} ms | "
-            f"Detection time: {detection_ms:.0f} ms"
-        )
+        now = time.monotonic()
+        if (
+            now - st.session_state.camera_last_performance_update
+            >= 1.0
+        ):
+            st.session_state.camera_last_performance_update = now
+            performance_placeholder.caption(
+                f"Camera frame: {original_width} × {original_height} | "
+                f"Frame age: {frame_age_ms:.0f} ms | "
+                f"Detection time: {detection_ms:.0f} ms"
+            )
 
     display_camera()
