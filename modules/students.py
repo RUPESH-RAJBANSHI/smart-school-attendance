@@ -8,7 +8,11 @@ from sqlalchemy.exc import IntegrityError
 
 from database.connection import SessionLocal
 from database.models import Student
-from modules.camera import CameraStream, build_camera_stream_url
+from modules.camera import (
+    CAMERA_PROCESSING_INTERVAL_SECONDS,
+    replace_camera_stream,
+    should_refresh_camera_preview,
+)
 from services.video_face_detection import (
     MIN_LIVE_FACE_FRAMES,
     detect_faces_in_frame,
@@ -90,11 +94,24 @@ def render_students_page():
                     "Live registration creates a face template for matching. "
                     "Templates are kept only in this browser session."
                 )
-            camera_url = st.text_input(
-                "Android camera address",
-                placeholder="http://192.168.1.3:8080",
-                key="registration_camera_url",
+            camera_source = st.selectbox(
+                "Camera source",
+                ["PC webcam", "Android IP camera"],
+                key="registration_camera_source",
             )
+            camera_url = ""
+            if camera_source == "Android IP camera":
+                camera_url = st.text_input(
+                    "Android camera address",
+                    placeholder="http://192.168.1.3:8080",
+                    key="registration_camera_url",
+                )
+                st.caption("Keep the phone and computer on the same Wi-Fi.")
+            else:
+                st.caption(
+                    "Uses the default camera on the computer running this app. "
+                    "For a remote deployment, this is the server's camera."
+                )
 
             camera_col, stop_col = st.columns(2)
             with camera_col:
@@ -112,39 +129,41 @@ def render_students_page():
 
             if stop_camera:
                 _clear_live_enrollment_detection()
-                st.rerun()
 
             if start_camera:
-                if not camera_url.strip():
-                    st.error("Enter your Android camera address.")
-                else:
-                    try:
-                        stream_url = build_camera_stream_url(camera_url)
-                        existing_stream = st.session_state.registration_camera_stream
-                        if existing_stream is not None:
-                            existing_stream.stop()
-                        st.session_state.registration_camera_stream = None
+                existing_stream = st.session_state.registration_camera_stream
+                try:
+                    camera, camera_error = replace_camera_stream(
+                        existing_stream,
+                        camera_source,
+                        camera_url,
+                    )
 
-                        camera = CameraStream(stream_url)
-                        if camera.error:
-                            st.error(camera.error)
-                        else:
-                            st.session_state.registration_camera_stream = camera
-                            st.session_state.registration_frame_bytes = None
-                            st.session_state.registration_face_streak = 0
-                            st.session_state.registration_last_frame_number = 0
-                            st.session_state.live_enrollment_detection = None
-                            st.rerun()
-                    except ValueError as error:
-                        st.error(str(error))
+                    if camera_error:
+                        st.error(camera_error)
+                    else:
+                        st.session_state.registration_camera_stream = camera
+                        st.session_state.registration_frame_bytes = None
+                        st.session_state.registration_face_streak = 0
+                        st.session_state.registration_last_frame_number = 0
+                        st.session_state.live_enrollment_detection = None
+                except ValueError as error:
+                    st.error(str(error))
 
             camera = st.session_state.registration_camera_stream
             if camera is not None:
                 preview_placeholder = st.empty()
-                status_placeholder = st.empty()
+                st.session_state["registration_preview_reserved"] = False
+                last_preview_time = [None]
 
-                @st.fragment(run_every=0.15)
+                @st.fragment(run_every=CAMERA_PROCESSING_INTERVAL_SECONDS)
                 def show_registration_camera():
+                    if not st.session_state.registration_preview_reserved:
+                        preview_placeholder.empty()
+                        st.session_state.registration_preview_reserved = True
+
+                    status_placeholder = st.empty()
+
                     frame, frame_time, frame_number = camera.read_latest()
                     if camera.error:
                         status_placeholder.error(camera.error)
@@ -189,22 +208,28 @@ def render_students_page():
                             "Waiting for exactly one clear face..."
                         )
 
-                    success, preview = cv2.imencode(
-                        ".jpg",
-                        preview_frame,
-                        [cv2.IMWRITE_JPEG_QUALITY, 90],
-                    )
-                    if not success:
-                        status_placeholder.error(
-                            "Could not render the current camera frame."
+                    now = time.monotonic()
+                    if (
+                        last_preview_time[0] is None
+                        or should_refresh_camera_preview(last_preview_time[0], now)
+                    ):
+                        success, preview = cv2.imencode(
+                            ".jpg",
+                            preview_frame,
+                            [cv2.IMWRITE_JPEG_QUALITY, 90],
                         )
-                        return
+                        if not success:
+                            status_placeholder.error(
+                                "Could not render the current camera frame."
+                            )
+                            return
 
-                    preview_placeholder.image(
-                        preview.tobytes(),
-                        alt="Live student registration preview",
-                        width="stretch",
-                    )
+                        last_preview_time[0] = now
+                        preview_placeholder.image(
+                            preview.tobytes(),
+                            alt="Live student registration preview",
+                            width="stretch",
+                        )
 
                     if (
                         st.session_state.registration_face_streak

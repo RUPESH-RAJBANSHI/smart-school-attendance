@@ -9,10 +9,10 @@ from sqlalchemy.exc import IntegrityError
 from database.connection import SessionLocal
 from database.models import Attendance, Student
 from modules.camera import (
-    CAMERA_PREVIEW_INTERVAL_SECONDS,
+    CAMERA_PROCESSING_INTERVAL_SECONDS,
     CAMERA_PREVIEW_JPEG_QUALITY,
-    CameraStream,
-    build_camera_stream_url,
+    replace_camera_stream,
+    should_refresh_camera_preview,
 )
 from services.face_recognition import (
     detect_and_embed_faces,
@@ -24,6 +24,7 @@ from services.video_face_detection import (
 )
 
 LIVE_ATTENDANCE_FACE_DURATION_SECONDS = 5
+ATTENDANCE_TABLE_REFRESH_INTERVAL_SECONDS = 1.0
 
 
 def _clear_live_attendance_detection():
@@ -226,13 +227,25 @@ def render_attendance_page():
                 "same browser session before starting identity matching."
             )
 
-        camera_url = st.text_input(
-            "Android camera address",
-            placeholder="http://192.168.1.3:8080",
-            key="attendance_camera_url",
+        camera_source = st.selectbox(
+            "Camera source",
+            ["PC webcam", "Android IP camera"],
+            key="attendance_camera_source",
         )
+        camera_url = ""
+        if camera_source == "Android IP camera":
+            camera_url = st.text_input(
+                "Android camera address",
+                placeholder="http://192.168.1.3:8080",
+                key="attendance_camera_url",
+            )
+            st.caption("Keep the phone and computer on the same Wi-Fi.")
+        else:
+            st.caption(
+                "Uses the default camera on the computer running this app. "
+                "For a remote deployment, this is the server's camera."
+            )
         st.caption(
-            "Enter the camera's base address; the app adds /video. "
             "Keep one enrolled student in view for five seconds. A frame is "
             "captured when a face first appears."
         )
@@ -267,40 +280,41 @@ def render_attendance_page():
             st.session_state.continuous_attendance_last_frame_number = 0
             st.session_state.live_face_tracker.reset()
             st.session_state.live_attendance_results = {}
-            st.rerun()
 
         if start_continuous:
-            if not camera_url.strip():
-                st.error("Enter your Android camera address.")
+            old_stream = st.session_state.continuous_attendance_stream
+            try:
+                stream, camera_error = replace_camera_stream(
+                    old_stream,
+                    camera_source,
+                    camera_url,
+                )
+            except ValueError as error:
+                st.error(str(error))
             else:
-                try:
-                    stream_url = build_camera_stream_url(camera_url)
-                except ValueError as error:
-                    st.error(str(error))
+                if camera_error:
+                    st.error(camera_error)
                 else:
-                    old_stream = st.session_state.continuous_attendance_stream
-                    if old_stream is not None:
-                        old_stream.stop()
-                    st.session_state.continuous_attendance_stream = None
-
-                    stream = CameraStream(stream_url)
-                    if stream.error:
-                        st.error(stream.error)
-                    else:
-                        st.session_state.continuous_attendance_stream = stream
-                        st.session_state.continuous_attendance_last_frame_number = 0
-                        st.session_state.live_face_tracker.reset()
-                        st.session_state.live_attendance_results = {}
-                        st.rerun()
+                    st.session_state.continuous_attendance_stream = stream
+                    st.session_state.continuous_attendance_last_frame_number = 0
+                    st.session_state.live_face_tracker.reset()
+                    st.session_state.live_attendance_results = {}
 
         stream = st.session_state.continuous_attendance_stream
         if stream is not None:
             st.success("Live face detection is running.")
             preview_placeholder = st.empty()
-            status_placeholder = st.empty()
+            st.session_state["attendance_preview_reserved"] = False
+            last_preview_time = [None]
 
-            @st.fragment(run_every=CAMERA_PREVIEW_INTERVAL_SECONDS)
+            @st.fragment(run_every=CAMERA_PROCESSING_INTERVAL_SECONDS)
             def monitor_continuous_attendance():
+                if not st.session_state.attendance_preview_reserved:
+                    preview_placeholder.empty()
+                    st.session_state.attendance_preview_reserved = True
+
+                status_placeholder = st.empty()
+
                 frame, frame_time, frame_number = stream.read_latest()
                 if stream.error:
                     st.session_state.live_face_tracker.reset()
@@ -383,28 +397,33 @@ def render_attendance_page():
                     status_placeholder.error(str(error))
                     return
 
-                success, encoded = cv2.imencode(
-                    ".jpg",
-                    preview_frame,
-                    [cv2.IMWRITE_JPEG_QUALITY, CAMERA_PREVIEW_JPEG_QUALITY],
-                )
-                if not success:
-                    status_placeholder.error(
-                        "Could not render the current camera frame."
+                now = time.monotonic()
+                if (
+                    last_preview_time[0] is None
+                    or should_refresh_camera_preview(last_preview_time[0], now)
+                ):
+                    success, encoded = cv2.imencode(
+                        ".jpg",
+                        preview_frame,
+                        [cv2.IMWRITE_JPEG_QUALITY, CAMERA_PREVIEW_JPEG_QUALITY],
                     )
-                    return
+                    if not success:
+                        status_placeholder.error(
+                            "Could not render the current camera frame."
+                        )
+                        return
 
-                preview_placeholder.image(
-                    encoded.tobytes(),
-                    alt="Live face detection camera preview",
-                    width="stretch",
-                )
+                    last_preview_time[0] = now
+                    preview_placeholder.image(
+                        encoded.tobytes(),
+                        alt="Live face detection camera preview",
+                        width="stretch",
+                    )
 
                 durations, ready_student_ids = st.session_state.live_face_tracker.update(
                     set(current_matches),
                     time.monotonic(),
                 )
-                attendance_changed = False
                 for student_id in ready_student_ids:
                     recorded, message = record_attendance(student_id)
                     st.session_state.live_attendance_results[student_id] = (
@@ -412,10 +431,6 @@ def render_attendance_page():
                         message,
                     )
                     st.session_state.live_face_tracker.mark_completed(student_id)
-                    attendance_changed = attendance_changed or recorded
-
-                if attendance_changed:
-                    st.rerun()
 
                 if face_count == 0:
                     status_placeholder.warning("No face detected.")
@@ -601,8 +616,19 @@ def render_attendance_page():
                 st.warning(message)
 
     st.divider()
-    st.subheader("Today's attendance")
-    _render_attendance_records(date.today())
+
+    @st.fragment(
+        run_every=(
+            ATTENDANCE_TABLE_REFRESH_INTERVAL_SECONDS
+            if st.session_state.get("continuous_attendance_stream") is not None
+            else None
+        )
+    )
+    def render_today_attendance():
+        st.subheader("Today's attendance")
+        _render_attendance_records(date.today())
+
+    render_today_attendance()
 
 
 def render_attendance_history_page():

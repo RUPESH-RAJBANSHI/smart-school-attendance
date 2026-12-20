@@ -257,32 +257,38 @@ other devices. The administrator can create staff accounts in Settings.
 
 ## 📱 Android Camera Setup
 
-The application supports live camera streaming through an Android phone using an IP Webcam application.
+The application supports a webcam connected to the computer running Streamlit,
+or an Android phone streaming over the local network.
 
-Follow these steps:
+### Use the PC webcam
+
+1. Run the app on your computer with `python -m streamlit run app.py`.
+2. Open it at `http://localhost:8501` on that same computer.
+3. In Camera Monitoring, Attendance, or student enrollment, choose **PC webcam**.
+4. Click the button to start the camera.
+
+The app opens the computer's default webcam (camera index 0). Allow camera
+access if Windows prompts you, and close other apps that may already be using
+the camera. When the app runs on another computer or a cloud host, **PC webcam**
+refers to that host's camera, not the camera on your browser device.
+The displayed preview updates continuously (targeting about 10 frames per
+second); actual speed depends on the computer and camera. Live attendance and
+enrollment continue processing camera frames between preview updates.
+
+### Use an Android phone camera
 
 1. Install an IP Webcam application on your Android phone.
 2. Connect your phone and computer to the same Wi-Fi network.
-3. Start the camera server on your phone.
-4. Copy the IP address displayed by the application.
-5. Open the Camera Monitoring page.
-6. Enter the camera's base address.
+3. Start the camera server on your phone and copy the displayed IP address.
+4. Choose **Android IP camera**, then enter its base address, for example:
 
-Example:
+   ```text
+   http://192.168.1.3:8080
+   ```
 
-```text
-http://192.168.1.3:8080
-```
-
-The application automatically appends `/video` to the address.
-
-The final video stream address becomes:
-
-```text
-http://192.168.1.3:8080/video
-```
-
-**Note:** Replace the example IP address with the address displayed by your phone.
+The app automatically appends `/video` to the address.
+For lower network delay, set the Android camera app's stream resolution to
+640x480 or lower and keep the phone and computer on the same Wi-Fi network.
 
 ---
 
